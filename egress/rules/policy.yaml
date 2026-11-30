@@ -11,6 +11,10 @@
 #           human approvals never reach private addresses)
 #
 # `deny:` entries win over every allow.
+#
+# Keep this file to what approvals can't do: bootstrap (the Telegram API that
+# approvals arrive through, the host LLM), allow_private, and hard denies.
+# Everything else belongs in approvals, so there is one place to look.
 
 deny: []
 
@@ -28,18 +32,9 @@ allow:
   # - {source: agent, host: raw.githubusercontent.com, ports: [443]}
   # - {source: agent, host: codeload.github.com, ports: [443]}
 
-  # --- searxng (engines enabled in searxng/settings.yml) --------------------
-  - {source: searxng, host: www.google.com, ports: [443]}
-  - {source: searxng, host: cse.google.com, ports: [443]}
-  - {source: searxng, host: www.bing.com, ports: [443]}
-  - {source: searxng, host: duckduckgo.com, ports: [443]}
-  - {source: searxng, host: html.duckduckgo.com, ports: [443]}
-  - {source: searxng, host: search.brave.com, ports: [443]}
-  - {source: searxng, host: "*.wikipedia.org", ports: [443]}
-  - {source: searxng, host: query.wikidata.org, ports: [443]}
-  # Tracking-parameter rules for result URLs (searxng/seed_tracker_patterns.py).
-  - {source: searxng, host: rules1.clearurls.xyz, ports: [443]}
-  - {source: searxng, host: rules2.clearurls.xyz, ports: [443]}
+  # SearXNG engines and the ClearURLs tracker lists (rules1/rules2.clearurls.xyz)
+  # are human approvals, not rules here: approve "Allow always" when they first
+  # come in. Restart searxng after approving ClearURLs; it only fetches at boot.
 
   # --- sandbox (examples; approving from Telegram is usually better) --------
   # - {source: sandbox, host: pypi.org, ports: [443]}

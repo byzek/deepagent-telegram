@@ -359,9 +359,11 @@ For each connection the enforcer checks, in order:
 1. `egress/denyfeed.yaml` (baked into the image): paste sites, file drops,
    webhook catchers, tunnels, OAST hosts, `.onion`. Can never be approved.
 2. `deny:` rules in `egress/rules/policy.yaml`, then human denials.
-3. `allow:` rules in `policy.yaml` (reloaded on save; Telegram, the host LLM,
-   SearXNG's engines).
-4. Human approvals: "Allow 15 min" or "Allow always".
+3. `allow:` rules in `policy.yaml` (reloaded on save). Kept to what approvals
+   can't do: the Telegram API approvals arrive through, the host LLM
+   (`allow_private`), and hard denies.
+4. Human approvals: "Allow 15 min" or "Allow always". Everything else lives
+   here, including SearXNG's engines.
 5. Anything else is refused and logged as a pending request.
 
 When a sandbox command, search or outbound tool hits a refusal, the agent sees
@@ -375,16 +377,19 @@ first. Buttons: Allow 15 min / Allow always / Deny. Requests nobody justified
 sent after 90 seconds. A voice note that fails because the voice service was
 blocked is handed to the agent to justify.
 
-The dashboard's **Egress approvals** panel shows the same requests, active
-rules (with revoke), recent decisions and enforcer health. Approving there
-needs `DASHBOARD_TOKEN` entered in the panel.
+The dashboard's **Egress** tab shows the same requests, approvals (with
+revoke), the `policy.yaml` rules, enforcer health, and a searchable history
+where expired or revoked decisions can be made again. Acting there needs
+`DASHBOARD_TOKEN` entered in the tab.
 
-Approve ahead of time by adding a rule to `egress/rules/policy.yaml`:
+Approve ahead of time (bootstrap or `allow_private` only) by adding a rule to
+`egress/rules/policy.yaml`:
 
 ```yaml
 allow:
-  - {source: sandbox, host: pypi.org, ports: [443]}
-  - {source: sandbox, host: files.pythonhosted.org, ports: [443]}
+  - {source: sandbox, host: nas.lan, ports: [445], allow_private: true}
+deny:
+  - {source: "*", host: "*.doubleclick.net"}
 ```
 
 Setup: `make secrets` prints `EGRESS_ENFORCER_DB_PASSWORD` (required; the agent
