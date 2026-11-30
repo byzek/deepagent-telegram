@@ -528,9 +528,9 @@ _HTML = """<!doctype html>
     </div>
   </div>
 
-  <div class="panel"><h2>Per user</h2><table id="per_user"></table></div>
-  <div class="panel"><h2>Per memory backend</h2><table id="per_backend"></table></div>
-  <div class="panel"><h2>Per model</h2><table id="per_model"></table></div>
+  <div class="panel full"><h2>Per user</h2><table id="per_user"></table></div>
+  <div class="panel full"><h2>Per memory backend</h2><table id="per_backend"></table></div>
+  <div class="panel full"><h2>Per model</h2><table id="per_model"></table></div>
 </main>
 
 <main data-tab="network" hidden>
@@ -817,7 +817,7 @@ async function refreshEgress(){
 
 const EH_LIMIT=50; let ehOffset=0;
 function ehDecision(r){
-  if(r.status==='blocked')return '<span class="mut">hard deny list; edit policy to change</span>';
+  if(r.status==='blocked')return '<span class="mut">blocked by a deny rule (revoke it above, or edit policy.yaml)</span>';
   if(r.status==='pending')return decideBtns(r.id);
   let s='<span class="mut">'+esc(r.decided_by||'')+(r.decided_at?' · '+new Date(r.decided_at).toLocaleString():'')+'</span>';
   if(r.rule_action)s+='<br>'+pill(r.rule_action)+' '+(r.rule_expires_at?'until '+new Date(r.rule_expires_at).toLocaleString():'always')+(r.rule_active?'':' <span class="mut">(expired)</span>');
