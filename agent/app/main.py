@@ -10,6 +10,7 @@ import signal
 from app.config import settings
 from app.catalog import catalog_sampler
 from app.core import build_app_context, seed_user_ids
+from app.egress import Notifier
 from app.skills_install import _default_run_cmd
 from app.metrics import network_sampler
 from app.netconns import connection_sampler
@@ -72,6 +73,16 @@ async def amain() -> None:
         for module, handle in started
     }
     sched = asyncio.create_task(scheduler_loop(ctx, senders))
+    background = [sched]
+    tg = next((h for m, h in started if m.PLATFORM == "telegram"), None)
+    if tg is not None and settings.egress_approver_ids:
+        from app.messaging import telegram_adapter
+
+        notifier = Notifier(ctx.pool, functools.partial(telegram_adapter.notify_egress_request, tg),
+                            functools.partial(telegram_adapter.notify_egress_text, tg))
+        background.append(asyncio.create_task(notifier.loop()))
+    else:
+        log.warning("No Telegram egress approvers: approve egress requests in the dashboard.")
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -87,7 +98,8 @@ async def amain() -> None:
     sampler.cancel()
     cataloger.cancel()
     conns.cancel()
-    sched.cancel()
+    for task in background:
+        task.cancel()
     for module, handle in started:
         await module.stop(handle)
     await ctx.close()

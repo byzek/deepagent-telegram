@@ -1,0 +1,139 @@
+"""Telegram approvals: request DMs with buttons, approver-only decisions, and
+voice notes that fail because the voice service was blocked.
+
+Run with pytest:      pytest tests/test_egress_telegram.py   (from agent/)
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import os
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app import egress  # noqa: E402
+from app.messaging import telegram_adapter as tg  # noqa: E402
+
+REQ = dict(id=7, source="sandbox", host="pypi.org", port=443, attempts=1,
+           justification="Install requests for the user's script", context=None,
+           provenance={"user_message": "install it", "trigger": "execute: pip install requests",
+                       "untrusted": False})
+
+
+def _settings(monkeypatch, **kw):
+    s = dataclasses.replace(tg.settings, **kw)
+    monkeypatch.setattr(tg, "settings", s)
+
+
+def test_callback_data_roundtrip():
+    rows = tg.approval_keyboard(7).inline_keyboard
+    data = [b.callback_data for row in rows for b in row]
+    assert data == ["egress:7:once", "egress:7:always", "egress:7:deny"]
+    assert tg.parse_egress_callback("egress:7:always") == (7, "always")
+    for bad in ("egress:x:once", "egress:7:everything", "other:7:once", "egress:7"):
+        assert tg.parse_egress_callback(bad) is None
+
+
+def test_notify_request_dms_every_approver(monkeypatch):
+    _settings(monkeypatch, egress_approver_ids=frozenset({1, 2}))
+    sent = []
+
+    class Bot:
+        async def send_message(self, chat_id, text, reply_markup=None):
+            sent.append((chat_id, text, reply_markup))
+
+    asyncio.run(tg.notify_egress_request(SimpleNamespace(bot=Bot()), REQ))
+    assert sorted(c for c, _, _ in sent) == [1, 2]
+    assert all("pypi.org:443" in t and m is not None for _, t, m in sent)
+
+
+class _Query:
+    def __init__(self, uid, data):
+        self.from_user = SimpleNamespace(id=uid)
+        self.data = data
+        self.message = SimpleNamespace(text="Egress request #7 ...")
+        self.answers, self.edits = [], []
+
+    async def answer(self, text=None, show_alert=False):
+        self.answers.append(text)
+
+    async def edit_message_text(self, text):
+        self.edits.append(text)
+
+
+def _ctx():
+    return SimpleNamespace(application=SimpleNamespace(bot_data={"ctx": SimpleNamespace(pool="P")}))
+
+
+def test_callback_decides_for_approvers_only(monkeypatch):
+    _settings(monkeypatch, egress_approver_ids=frozenset({1}))
+    calls = []
+
+    async def decide(pool, rid, action, who):
+        calls.append((pool, rid, action, who))
+        return dict(id=rid, source="sandbox", host="pypi.org", port=443, status="approved", action=action)
+
+    monkeypatch.setattr(egress, "decide", decide)
+
+    q = _Query(2, "egress:7:always")
+    asyncio.run(tg._on_egress_callback(SimpleNamespace(callback_query=q), _ctx()))
+    assert calls == [] and q.answers and q.edits == []
+
+    q = _Query(1, "egress:7:always")
+    asyncio.run(tg._on_egress_callback(SimpleNamespace(callback_query=q), _ctx()))
+    assert calls == [("P", 7, "always", "telegram:1")]
+    assert "always" in q.edits[0].lower() and "telegram:1" not in q.edits[0]
+
+
+def test_callback_on_decided_request(monkeypatch):
+    _settings(monkeypatch, egress_approver_ids=frozenset({1}))
+
+    async def decide(pool, rid, action, who):
+        return None
+
+    monkeypatch.setattr(egress, "decide", decide)
+    q = _Query(1, "egress:7:deny")
+    asyncio.run(tg._on_egress_callback(SimpleNamespace(callback_query=q), _ctx()))
+    assert "already decided" in q.edits[0]
+
+
+def test_voice_failure_from_blocked_model_download_goes_to_the_agent(monkeypatch):
+    _settings(monkeypatch, allowed_telegram_user_ids=frozenset({1}), voice_url="http://voice:8000")
+    monkeypatch.setattr(tg.voice, "enabled", lambda: True)
+
+    async def transcribe(data):
+        raise RuntimeError("500 Internal Server Error")
+
+    async def blocked_since(pool, since, sources):
+        assert tuple(sources) == ("voice",)
+        return [dict(id=9, source="voice", host="huggingface.co", port=443, status="pending")]
+
+    turns = []
+
+    async def run_turn(update, context, text, images=(), *, spoken=False):
+        turns.append((text, spoken))
+
+    monkeypatch.setattr(tg.voice, "transcribe", transcribe)
+    monkeypatch.setattr(egress, "blocked_since", blocked_since)
+    monkeypatch.setattr(tg, "_run_turn", run_turn)
+
+    class File:
+        async def download_as_bytearray(self):
+            return bytearray(b"ogg")
+
+    async def get_file(file_id):
+        return File()
+
+    async def noop(*a, **kw):
+        return None
+
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=1), effective_chat=SimpleNamespace(id=5),
+        message=SimpleNamespace(voice=SimpleNamespace(file_id="f"), audio=None, reply_text=noop))
+    context = SimpleNamespace(bot=SimpleNamespace(get_file=get_file, send_chat_action=noop),
+                              application=SimpleNamespace(bot_data={"ctx": SimpleNamespace(pool="P")}))
+    asyncio.run(tg._on_voice(update, context))
+    [(text, spoken)] = turns
+    assert "huggingface.co:443" in text and "request_id=9" in text and spoken

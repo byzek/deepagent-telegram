@@ -61,10 +61,12 @@ Design decisions baked in (and why):
         └───────────┘        └────────┘
 ```
 
-All services share one internal bridge network. The only host-published port is
-the **SearXNG debug UI on `127.0.0.1:8888`** (localhost only; comment it out in
-`docker-compose.yml` to seal it completely). The agent has **no inbound ports** —
-it reaches Telegram outbound via long-polling.
+Every service network is `internal` (no route out). Outbound traffic from the
+agent, sandbox, SearXNG and voice goes through the **`enforcer`** egress proxy,
+which denies by default; see [Egress](#egress-deny-by-default-human-approval).
+The `edge` forwarder publishes the dashboard (`127.0.0.1:8899`) and the SearXNG
+debug UI (`127.0.0.1:8888`); nothing else has host ports. The agent has **no
+inbound ports**: it reaches Telegram outbound via long-polling.
 
 ---
 
@@ -307,10 +309,10 @@ a `brave_search` tool. It's a proper API, so it never sees a CAPTCHA. The system
 prompt tells the agent to try SearXNG first and fall back to Brave when SearXNG is
 empty or rate-limited. This is the reliable path — prefer it.
 
-**2. Tor proxy (situational, off by default).** A `tor` container is included and
-healthchecked. You can route SearXNG's upstream engine traffic through it by
-uncommenting the `proxies:` block in `searxng/settings.yml`, then `make restart`
-(or restart the `searxng` service).
+**2. Tor proxy (situational, off by default).** A `tor` container is included
+behind the `tor` compose profile. It needs raw connections to Tor relays, which
+the egress enforcer doesn't carry, so it can't reach the network in this setup;
+SearXNG's `outgoing.proxies` points at the enforcer instead.
 
 > Honest caveat: routing **all** engines through Tor usually makes things *worse*
 > — Google/Bing actively block Tor exit nodes, producing more CAPTCHAs and fewer
@@ -337,6 +339,72 @@ filesystem (writable `/workspace` + tmpfs `/tmp`), and CPU/memory/pids limits.
 
 This is by design an execution endpoint — the *container* is the security
 boundary. Keep it on the internal network (it is) and keep the token secret.
+
+The sandbox sits on its own network with only the agent and the enforcer, so it
+can't reach Postgres or the other services. Its network access needs approval
+(next section).
+
+---
+
+## Egress: deny by default, human approval
+
+Nothing in the stack can open a connection to the internet or your LAN except
+the `enforcer` container, an HTTP proxy that every other service is pointed at
+(`HTTPS_PROXY`, SearXNG's `outgoing.proxies`). Every service network is
+`internal: true`, so a tool that ignores the proxy (or raw TCP/UDP, DNS, ssh)
+just fails: there's no route.
+
+For each connection the enforcer checks, in order:
+
+1. `egress/denyfeed.yaml` (baked into the image): paste sites, file drops,
+   webhook catchers, tunnels, OAST hosts, `.onion`. Can never be approved.
+2. `deny:` rules in `egress/rules/policy.yaml`, then human denials.
+3. `allow:` rules in `policy.yaml` (reloaded on save; Telegram, the host LLM,
+   SearXNG's engines).
+4. Human approvals: "Allow 15 min" or "Allow always".
+5. Anything else is refused and logged as a pending request.
+
+When a sandbox command, search or outbound tool hits a refusal, the agent sees
+an `[egress] BLOCKED <source> <host>:<port> (request #N)` note and must call
+`request_network_access` with a justification. You get a Telegram DM (to
+`EGRESS_APPROVER_IDS`, default: everyone in `ALLOWED_TELEGRAM_USER_IDS`) with
+the justification, your last message, the command that triggered it, and a
+warning when untrusted content (search results, downloads) entered the turn
+first. Buttons: Allow 15 min / Allow always / Deny. Requests nobody justified
+(service-originated, e.g. SearXNG engines or the voice model download) are
+sent after 90 seconds. A voice note that fails because the voice service was
+blocked is handed to the agent to justify.
+
+The dashboard's **Egress approvals** panel shows the same requests, active
+rules (with revoke), recent decisions and enforcer health. Approving there
+needs `DASHBOARD_TOKEN` entered in the panel.
+
+Approve ahead of time by adding a rule to `egress/rules/policy.yaml`:
+
+```yaml
+allow:
+  - {source: sandbox, host: pypi.org, ports: [443]}
+  - {source: sandbox, host: files.pythonhosted.org, ports: [443]}
+```
+
+Setup: `make secrets` prints `EGRESS_ENFORCER_DB_PASSWORD` (required; the agent
+creates the enforcer's Postgres role with it) and `DASHBOARD_TOKEN`.
+
+Limits worth knowing:
+
+- Decisions are per host and port, not per URL: HTTPS is tunneled, so the
+  enforcer sees the host name, not the path.
+- An approved host can still be used to send data out. Uploads to a host
+  approved in the last 24 hours are cut off after `EGRESS_UPLOAD_CAP` bytes (10
+  MB), and approvals never reach private/LAN addresses (only YAML
+  `allow_private` rules do).
+- Services are identified by their Docker DNS name. One-off containers
+  (`docker compose run`) aren't recognized and are refused.
+- Docker's embedded DNS on internal networks doesn't forward external lookups
+  (verified with a packet capture on Docker 29), so DNS isn't a side channel.
+- The enforcer's DB role can log attempts and read rules, but can't approve
+  anything or read other tables.
+- Changing a `*_SUBNET` setting needs `make down && make up`.
 
 ---
 
@@ -418,7 +486,9 @@ person on Telegram and Discord has separate memory unless you deliberately share
 
 ## Dashboard
 
-A read-only metrics UI at **http://127.0.0.1:8899** (localhost-only). It shows:
+A metrics UI at **http://127.0.0.1:8899** (published by `edge`; set
+`DASHBOARD_BIND=0.0.0.0` for LAN access, plain HTTP). It's read-only except for
+egress approvals, which need `DASHBOARD_TOKEN`. It shows:
 
 - **Savings vs cloud**: prices your actual local token volume against a cloud
   model you'd otherwise pay for, and reports the cost you avoided. Tune the
@@ -621,6 +691,8 @@ message (token rows) and run long enough to take two network samples.
   `SEARXNG_SECRET`, and `POSTGRES_PASSWORD` before real use.
 - The sandbox is a deliberate code-execution surface; it's unprivileged,
   network-internal, token-gated, and resource-capped. Don't publish its port.
+- All outbound traffic is deny-by-default through the egress enforcer; see
+  [Egress](#egress-deny-by-default-human-approval).
 - Access is allowlist-only by Telegram user id. Long-polling means no inbound
   ports and no exposed webhook to secure.
 - Per-user memory isolation prevents one user's stored notes from leaking into

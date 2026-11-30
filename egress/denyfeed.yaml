@@ -1,0 +1,97 @@
+# Hard-blocked destinations, baked into the enforcer image. No approval (YAML or
+# human) can open these: they are where injected instructions and malicious
+# packages send stolen data, or how they open a way back in. Matches any port.
+# `*.x` matches subdomains only, so list the apex too.
+hosts:
+  # Paste sites
+  - pastebin.com
+  - "*.pastebin.com"
+  - paste.ee
+  - hastebin.com
+  - ghostbin.co
+  - dpaste.org
+  - dpaste.com
+  - rentry.co
+  - rentry.org
+  - controlc.com
+  - privatebin.net
+  - "*.privatebin.net"
+  - termbin.com
+  - ix.io
+  - sprunge.us
+  - paste.rs
+  - 0x0.st
+  # File drops
+  - transfer.sh
+  - file.io
+  - temp.sh
+  - bashupload.com
+  - catbox.moe
+  - "*.catbox.moe"
+  - litterbox.catbox.moe
+  - gofile.io
+  - "*.gofile.io"
+  - anonfiles.com
+  - wetransfer.com
+  - "*.wetransfer.com"
+  - sendspace.com
+  - mega.nz
+  - "*.mega.nz"
+  - uguu.se
+  - pixeldrain.com
+  # Webhook catchers / request bins
+  - webhook.site
+  - "*.webhook.site"
+  - requestbin.com
+  - "*.requestbin.com"
+  - "*.m.pipedream.net"
+  - pipedream.net
+  - beeceptor.com
+  - "*.beeceptor.com"
+  - hookbin.com
+  - requestcatcher.com
+  - "*.requestcatcher.com"
+  - postb.in
+  - ptsv2.com
+  - ptsv3.com
+  - webhook.cool
+  - "*.free.beeceptor.com"
+  # Tunnels / reverse proxies (a way back in)
+  - ngrok.io
+  - "*.ngrok.io"
+  - ngrok.app
+  - "*.ngrok.app"
+  - ngrok-free.app
+  - "*.ngrok-free.app"
+  - "*.ngrok.dev"
+  - "*.trycloudflare.com"
+  - localtunnel.me
+  - "*.loca.lt"
+  - serveo.net
+  - "*.serveo.net"
+  - localhost.run
+  - "*.lhr.life"
+  - "*.pinggy.io"
+  - "*.pinggy.link"
+  - "*.bore.pub"
+  - bore.pub
+  - "*.telebit.io"
+  - "*.playit.gg"
+  - "*.devtunnels.ms"
+  # Out-of-band callback hosts used to confirm and exfiltrate injections
+  - "*.oast.fun"
+  - "*.oast.live"
+  - "*.oast.me"
+  - "*.oast.online"
+  - "*.oast.pro"
+  - "*.oast.site"
+  - "*.interact.sh"
+  - interact.sh
+  - "*.burpcollaborator.net"
+  - "*.oastify.com"
+  - "*.dnslog.cn"
+  - "*.ceye.io"
+  - "*.requestrepo.com"
+  - "*.canarytokens.com"
+  # Tor hidden services (tor runs behind its own profile)
+  - "*.onion"

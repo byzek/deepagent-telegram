@@ -12,7 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app import reflect, russian, scheduler, threads  # noqa: E402
+from app import egress, reflect, russian, scheduler, threads  # noqa: E402
 
 
 class _PreparingConn:
@@ -57,6 +57,21 @@ def test_russian_ddl_is_not_prepared():
 
 def test_reflect_ddl_is_not_prepared():
     _assert_runs_full_ddl(reflect.ensure_table, reflect.DDL)
+
+
+def test_egress_ddl_is_not_prepared():
+    _assert_runs_full_ddl(egress.ensure_table, egress.DDL)
+
+
+def test_egress_role_is_not_prepared_and_rejects_bad_passwords():
+    pw = "a" * 32
+    _assert_runs_full_ddl(lambda pool: egress.ensure_role(pool, pw), egress.role_sql(pw))
+    for bad in ("short", "x" * 20 + "'; DROP TABLE x; --", "x" * 20 + " "):
+        try:
+            egress.role_sql(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad!r}")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from app.config import settings
 from app.prompt import system_prompt
 from app.tools import (
     build_deliberate_tools,
+    build_egress_tools,
     build_file_tools,
     build_image_tools,
     build_memory_tools,
@@ -39,7 +40,7 @@ log = logging.getLogger(__name__)
 ALWAYS_AVAILABLE_TOOLS = [
     "write_todos", "ls", "read_file", "write_file", "edit_file", "delete",
     "glob", "grep", "execute", "task", "search_memory", "search_skills",
-    "deliberate",
+    "deliberate", "request_network_access",
 ]
 
 # Injected into the system prompt every turn (per-user, via the /memories/ route).
@@ -138,13 +139,13 @@ def _build_memory(backend) -> _Memory:
     return _Memory(backend=backend, sources=MEMORY_SOURCES)
 
 
-def _build_backend() -> CompositeBackend:
+def _build_backend(pool=None) -> CompositeBackend:
     """Default backend is the sandbox: the file tools AND the built-in `execute`
     tool share the isolated container's real `/workspace` (one filesystem, no
     in-graph scratch). `/memories/` and `/skills/` are routed to the Postgres
     store, namespaced per user so each person's data is private and durable."""
     return CompositeBackend(
-        default=SandboxBackend(),
+        default=SandboxBackend(pool),
         routes={
             "/memories/": StoreBackend(
                 namespace=lambda rt: ("memories", rt.context.user_id),
@@ -171,11 +172,12 @@ def build_tools(pool) -> list:
     # `execute` that now works because our default backend is sandbox-capable.
     # A second tool named `execute` would collide with it.
     return [
-        *build_search_tools(),
+        *build_search_tools(pool),
         *build_memory_tools(),
-        *build_skill_tools(),
+        *build_skill_tools(pool),
         *build_schedule_tools(pool),
-        *build_image_tools(),
+        *build_image_tools(pool),
+        *build_egress_tools(pool),
         *build_file_tools(),
         *build_network_tools(pool),
         *build_russian_tools(pool),
@@ -196,7 +198,7 @@ def build_agent(checkpointer, store, pool):
     model = _build_model()
     tools = build_tools(pool)
 
-    backend = _build_backend()
+    backend = _build_backend(pool)
     middleware = [TodoListMiddleware(), _build_memory(backend)]
     selector = _build_tool_selector()
     if selector is not None:

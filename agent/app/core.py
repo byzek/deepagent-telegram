@@ -8,7 +8,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from app import catalog, netconns, reflect, russian, scheduler, threads
+from app import catalog, egress, netconns, reflect, russian, scheduler, threads
 from app.agent import build_agent
 from app.config import settings
 from app.embeddings import build_embeddings
@@ -64,6 +64,9 @@ async def build_app_context() -> AppContext:
     await catalog.ensure_table(persistence.pool)
     await netconns.ensure_table(persistence.pool)
     await reflect.ensure_table(persistence.pool)
+    await egress.ensure_table(persistence.pool)
+    if settings.egress_enforcer_db_password:
+        await egress.ensure_role(persistence.pool, settings.egress_enforcer_db_password)
 
     embeddings = build_embeddings()
     mem = await build_memory_store(persistence.pool, embeddings)

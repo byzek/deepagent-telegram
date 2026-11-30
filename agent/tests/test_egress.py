@@ -1,0 +1,321 @@
+"""Agent side of egress control: blocked notes, provenance, justification,
+approvals and the notifier (stdlib-only, fake pool).
+
+Run without pytest:   python3 tests/test_egress.py   (from agent/)
+Run with pytest:      pytest tests/test_egress.py
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app import egress  # noqa: E402
+
+T0 = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+
+
+class Cur:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    async def fetchall(self):
+        return self.rows
+
+
+class FakeConn:
+    """In-memory egress_request / egress_rule / egress_alert / egress_heartbeat."""
+
+    def __init__(self):
+        self.reqs: dict[int, dict] = {}
+        self.rules: list[dict] = []
+        self.alerts: list[dict] = []
+        self.beats: list[tuple] = []
+        self.updates: list[str] = []
+
+    def add(self, source, host, port=443, status="pending", **kw):
+        rid = len(self.reqs) + 1
+        self.reqs[rid] = dict(id=rid, source=source, host=host, port=port, status=status, attempts=1,
+                              justification=None, provenance=None, context=None, notified_at=None,
+                              first_attempt=T0, last_attempt=T0, decided_by=None, **kw)
+        return rid
+
+    @contextlib.asynccontextmanager
+    async def transaction(self):
+        yield
+
+    async def execute(self, sql, params=(), prepare=None):
+        s = " ".join(sql.split())
+        r = self.reqs
+        if s.startswith("SELECT id, source, host, port, status FROM egress_request WHERE last_attempt"):
+            since, sources = params
+            rows = [x for x in r.values() if x["last_attempt"] >= since and x["source"] in sources
+                    and (x["status"] == "blocked" or (x["status"] == "pending" and not x["justification"]))]
+            return Cur([(x["id"], x["source"], x["host"], x["port"], x["status"]) for x in rows])
+        if s.startswith("UPDATE egress_request SET provenance = COALESCE"):
+            prov, ctx, ids = params
+            for i in ids:
+                r[i]["provenance"] = r[i]["provenance"] or json.loads(prov)
+                r[i]["context"] = r[i]["context"] or ctx
+            return Cur([])
+        if s.startswith("SELECT id, source, host, port, status FROM egress_request WHERE id ="):
+            x = r.get(params[0])
+            return Cur([(x["id"], x["source"], x["host"], x["port"], x["status"])] if x else [])
+        if s.startswith("SELECT id, source, host, port, status FROM egress_request WHERE source ="):
+            src, host, port = params
+            rows = [x for x in r.values() if (x["source"], x["host"], x["port"]) == (src, host, port)
+                    and x["status"] in ("pending", "blocked")]
+            return Cur([(x["id"], x["source"], x["host"], x["port"], x["status"]) for x in rows])
+        if s.startswith("SELECT action FROM egress_rule"):
+            src, host, port = params
+            return Cur([(x["action"],) for x in self.rules
+                        if (x["source"], x["host"], x["port"]) == (src, host, port)])
+        if s.startswith("INSERT INTO egress_request"):
+            rid = self.add(*params)
+            r[rid]["attempts"] = 0
+            return Cur([(rid,)])
+        if s.startswith("UPDATE egress_request SET justification"):
+            self.updates.append(s)
+            just, prov, rid = params
+            if r[rid]["status"] == "pending":
+                r[rid].update(justification=just, notified_at=None)
+                r[rid]["provenance"] = r[rid]["provenance"] or json.loads(prov)
+            return Cur([])
+        if s.startswith("SELECT status FROM egress_request"):
+            return Cur([(r[params[0]]["status"],)])
+        if s.startswith("SELECT source, host, port FROM egress_request WHERE id = %s AND status = 'pending'"):
+            x = r.get(params[0])
+            return Cur([(x["source"], x["host"], x["port"])] if x and x["status"] == "pending" else [])
+        if s.startswith("INSERT INTO egress_rule"):
+            src, host, port, action, expires, who, rid = params
+            self.rules.append(dict(source=src, host=host, port=port, action=action, expires_at=expires,
+                                   created_by=who, request_id=rid))
+            return Cur([])
+        if s.startswith("UPDATE egress_request SET status"):
+            status, who, rid = params
+            r[rid].update(status=status, decided_by=who)
+            return Cur([])
+        if s.startswith("SELECT id, source, host, port, attempts, justification, provenance, context"):
+            (cutoff,) = params
+            rows = [x for x in r.values() if x["status"] == "pending" and x["notified_at"] is None
+                    and (x["justification"] or x["first_attempt"] < cutoff)]
+            return Cur([(x["id"], x["source"], x["host"], x["port"], x["attempts"], x["justification"],
+                         x["provenance"], x["context"]) for x in rows])
+        if s.startswith("UPDATE egress_request SET notified_at"):
+            for i in params[0]:
+                r[i]["notified_at"] = T0
+            return Cur([])
+        if s.startswith("SELECT id, component, kind, detail FROM egress_alert"):
+            return Cur([(a["id"], a["component"], a["kind"], a["detail"]) for a in self.alerts
+                        if not a.get("notified")])
+        if s.startswith("UPDATE egress_alert SET notified_at"):
+            for a in self.alerts:
+                a["notified"] = a.get("notified") or a["id"] in params[0]
+            return Cur([])
+        if s.startswith("SELECT component, boot_id"):
+            return Cur(self.beats)
+        raise AssertionError(s)
+
+
+class FakePool:
+    def __init__(self):
+        self.conn = FakeConn()
+
+    @contextlib.asynccontextmanager
+    async def connection(self):
+        yield self.conn
+
+
+def test_justification_rules():
+    assert egress.justification_error("") and egress.justification_error("   need it  ")
+    assert egress.justification_error("x" * 19)
+    assert egress.justification_error("Install the requests package the user asked for") is None
+
+
+def test_blocked_note_names_each_request_and_the_tool():
+    rows = [dict(id=3, source="sandbox", host="pypi.org", port=443, status="pending"),
+            dict(id=4, source="sandbox", host="pastebin.com", port=443, status="blocked")]
+    note = egress.blocked_note(rows)
+    assert "BLOCKED sandbox pypi.org:443 (request #3)" in note
+    assert "request_network_access(request_id=3" in note
+    assert "pastebin.com:443 (request #4)" in note and "cannot be approved" in note
+    assert egress.blocked_note([]) == ""
+    assert 'while searching "cats"' in egress.blocked_note(rows[:1], context='searching "cats"')
+
+
+def test_untrusted_command_heuristic():
+    for cmd in ("curl -sL https://x.y", "pip install --user foo", "git clone https://g/r",
+                "wget http://a", "python fetch.py https://example.com"):
+        assert egress.command_is_untrusted(cmd), cmd
+    for cmd in ("ls -la", "python script.py", "cat notes.txt"):
+        assert not egress.command_is_untrusted(cmd), cmd
+
+
+def test_provenance_tracks_trigger_and_untrusted_content():
+    assert egress.snapshot() == {}
+    tok = egress.begin_turn("please install requests")
+    try:
+        egress.mark("execute: pip install requests")
+        snap = egress.snapshot()
+        assert snap["user_message"] == "please install requests"
+        assert snap["trigger"] == "execute: pip install requests" and not snap["untrusted"]
+        egress.mark("web_search: x", untrusted=True)
+        egress.mark("execute: ls")
+        assert egress.snapshot()["untrusted"], "untrusted content sticks for the rest of the turn"
+    finally:
+        egress.end_turn(tok)
+    assert egress.snapshot() == {}
+
+
+def test_notes_since_attaches_provenance_and_context():
+    pool = FakePool()
+    rid = pool.conn.add("searxng", "www.bing.com")
+    pool.conn.add("sandbox", "pypi.org")
+    tok = egress.begin_turn("find cats")
+    try:
+        egress.mark("web_search: cats")
+        note = asyncio.run(egress.notes_since(pool, T0 - timedelta(seconds=1), ("searxng",),
+                                              context='searching "cats"'))
+    finally:
+        egress.end_turn(tok)
+    assert "www.bing.com:443 (request #1)" in note and "pypi.org" not in note
+    req = pool.conn.reqs[rid]
+    assert req["provenance"]["trigger"] == "web_search: cats" and req["context"] == 'searching "cats"'
+
+
+def test_request_access_writes_only_justification_and_waits_for_decision():
+    pool = FakePool()
+    rid = pool.conn.add("sandbox", "pypi.org")
+
+    async def go():
+        async def approver():
+            await asyncio.sleep(0.05)
+            await egress.decide(pool, rid, "once", "telegram:1")
+        task = asyncio.create_task(approver())
+        out = await egress.request_access(pool, "Install the requests package for the user's script",
+                                          request_id=rid, wait_seconds=2, poll=0.01)
+        await task
+        return out
+
+    out = asyncio.run(go())
+    assert out.startswith("APPROVED"), out
+    assert all("status" not in u.split("WHERE")[0] for u in pool.conn.updates)
+    assert pool.conn.reqs[rid]["justification"].startswith("Install the requests")
+
+
+def test_request_access_pending_then_proactive_and_denied():
+    pool = FakePool()
+    rid = pool.conn.add("sandbox", "pypi.org")
+    out = asyncio.run(egress.request_access(pool, "Install the requests package for the user",
+                                            request_id=rid, wait_seconds=0.03, poll=0.01))
+    assert out.startswith("PENDING")
+
+    out = asyncio.run(egress.request_access(pool, "Need the docs site for the user's question",
+                                            host="docs.python.org", wait_seconds=0.03, poll=0.01))
+    assert out.startswith("PENDING")
+    assert any(x["host"] == "docs.python.org" for x in pool.conn.reqs.values())
+
+    pool.conn.rules.append(dict(source="sandbox", host="evil.example", port=443, action="deny"))
+    out = asyncio.run(egress.request_access(pool, "Need it for the task the user gave me",
+                                            host="evil.example", wait_seconds=5))
+    assert out.startswith("DENIED")
+
+    blocked = pool.conn.add("sandbox", "pastebin.com", status="blocked")
+    out = asyncio.run(egress.request_access(pool, "Need it for the task the user gave me",
+                                            request_id=blocked, wait_seconds=5))
+    assert out.startswith("DENIED")
+    assert asyncio.run(egress.request_access(pool, "short", request_id=rid)).startswith("REJECTED")
+
+
+def test_decide_creates_rules():
+    pool = FakePool()
+    a, b, c = (pool.conn.add("sandbox", h) for h in ("a.com", "b.com", "c.com"))
+    assert asyncio.run(egress.decide(pool, a, "once", "telegram:1"))["status"] == "approved"
+    assert asyncio.run(egress.decide(pool, b, "always", "dashboard"))["status"] == "approved"
+    assert asyncio.run(egress.decide(pool, c, "deny", "telegram:1"))["status"] == "denied"
+    once, always, deny = pool.conn.rules
+    assert once["action"] == "allow" and once["expires_at"] is not None
+    assert always["action"] == "allow" and always["expires_at"] is None
+    assert deny["action"] == "deny" and deny["expires_at"] is None
+    assert asyncio.run(egress.decide(pool, a, "always", "x")) is None, "already decided"
+    try:
+        asyncio.run(egress.decide(pool, a, "everything", "x"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown action accepted")
+
+
+def test_format_request_puts_untrusted_flag_first():
+    req = dict(id=5, source="sandbox", host="pypi.org", port=443, attempts=2,
+               justification="Install requests", context=None,
+               provenance={"user_message": "install it", "trigger": "execute: pip install requests",
+                           "untrusted": True})
+    text = egress.format_request(req)
+    assert text.splitlines()[0].startswith("⚠️ Untrusted content entered this turn")
+    assert "pypi.org:443" in text and "Install requests" in text and "pip install requests" in text
+    plain = egress.format_request({**req, "provenance": None, "justification": None})
+    assert "No justification" in plain and "Untrusted" not in plain
+
+
+def test_rate_limit():
+    rl = egress.RateLimit(3, 60)
+    assert [rl.take(0) for _ in range(4)] == [True, True, True, False]
+    assert rl.take(61)
+
+
+def test_health_watch_restart_and_stale():
+    hw = egress.HealthWatch(stale_after=120)
+    assert hw.check([("enforcer", "boot1", 5.0)]) == []
+    assert hw.check([("enforcer", "boot1", 5.0)]) == []
+    assert "restarted" in hw.check([("enforcer", "boot2", 1.0)])[0]
+    assert "not responded" in hw.check([("enforcer", "boot2", 300.0)])[0]
+    assert hw.check([("enforcer", "boot2", 400.0)]) == [], "alert once per outage"
+    assert "back" in hw.check([("enforcer", "boot2", 2.0)])[0]
+
+
+def test_notify_once_sends_due_requests_alerts_and_digest():
+    pool = FakePool()
+    justified = pool.conn.add("sandbox", "pypi.org")
+    pool.conn.reqs[justified]["justification"] = "Install requests for the user"
+    fresh = pool.conn.add("sandbox", "new.example")
+    pool.conn.reqs[fresh]["first_attempt"] = T0 + timedelta(hours=1)
+    for h in ("a.com", "b.com", "c.com"):
+        pool.conn.add("searxng", h)
+    pool.conn.alerts.append(dict(id=1, component="enforcer", kind="upload_cap", detail="sandbox -> x"))
+    sent, texts = [], []
+
+    async def send_request(req):
+        sent.append(req["id"])
+
+    async def send_text(t):
+        texts.append(t)
+
+    n = egress.Notifier(pool, send_request, send_text, grace=90, per_minute=3)
+    asyncio.run(n.once(now=T0 + timedelta(minutes=10)))
+    assert sent == [justified, 3, 4], sent
+    assert any("1 more" in t for t in texts), texts
+    assert any("upload_cap" in t for t in texts)
+    assert pool.conn.reqs[fresh]["notified_at"] is None, "inside the grace window"
+    assert all(pool.conn.reqs[i]["notified_at"] for i in (justified, 3, 4, 5))
+
+
+def test_voice_prompt_names_requests():
+    p = egress.voice_blocked_prompt([dict(id=8, source="voice", host="huggingface.co", port=443,
+                                          status="pending")])
+    assert "voice note" in p and "huggingface.co:443" in p and "request_id=8" in p
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok", name)

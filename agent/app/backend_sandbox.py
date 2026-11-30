@@ -32,6 +32,7 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from app import egress
 from app.config import settings
 from app.sandbox_fs import NO_OUTPUT, download_command, fs_error_code, upload_command
 
@@ -99,13 +100,31 @@ class SandboxBackend(BaseSandbox):
     """Sandbox `execute` + a filesystem derived from it, both proxied to the
     isolated `sandbox` container. File tools and `execute` share one real
     `/workspace`; `/memories/` and `/skills/` are routed elsewhere in `agent.py`.
+
+    With a `pool`, `aexecute` appends an `[egress]` note for every connection
+    the enforcer refused while the command ran.
     """
+
+    def __init__(self, pool=None):
+        self.pool = pool
 
     @property
     def id(self) -> str:
         return settings.sandbox_url
 
     async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        if self.pool is None:
+            return await self._aexecute(command, timeout)
+        egress.mark(f"execute: {command}", untrusted=egress.command_is_untrusted(command))
+        since = egress.now()
+        resp = await self._aexecute(command, timeout)
+        note = await egress.notes_since(self.pool, since, ("sandbox",))
+        if note:
+            resp = ExecuteResponse(output=f"{resp.output}\n\n{note}", exit_code=resp.exit_code,
+                                   truncated=resp.truncated)
+        return resp
+
+    async def _aexecute(self, command: str, timeout: int | None) -> ExecuteResponse:
         try:
             async with httpx.AsyncClient(timeout=_client_timeout(timeout)) as client:
                 resp = await client.post(
@@ -138,7 +157,7 @@ class SandboxBackend(BaseSandbox):
     async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         out: list[FileUploadResponse] = []
         for path, content in files:
-            out.append(_upload_response(path, await self.aexecute(upload_command(path, content))))
+            out.append(_upload_response(path, await self._aexecute(upload_command(path, content), None)))
         return out
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
@@ -147,5 +166,5 @@ class SandboxBackend(BaseSandbox):
     async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         out: list[FileDownloadResponse] = []
         for path in paths:
-            out.append(_download_response(path, await self.aexecute(download_command(path))))
+            out.append(_download_response(path, await self._aexecute(download_command(path), None)))
         return out

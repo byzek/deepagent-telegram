@@ -38,7 +38,7 @@ up: preflight ## Build (if needed) and start the whole stack in the background
 	$(COMPOSE) up -d --build
 
 down: ## Stop and remove containers (keeps volumes / data)
-	$(COMPOSE) --profile qdrant --profile voice down
+	$(COMPOSE) --profile qdrant --profile voice --profile tor down
 
 build: ## Build images
 	$(COMPOSE) build
@@ -70,10 +70,12 @@ pull: ## Pull the latest third-party images (searxng, valkey, tor, postgres)
 config: ## Render the fully-interpolated compose config
 	$(COMPOSE) config
 
-secrets: ## Print fresh random secrets for SEARXNG_SECRET / SANDBOX_TOKEN / VOICE_TOKEN
+secrets: ## Print fresh random secrets for the *_SECRET / *_TOKEN / *_PASSWORD settings
 	@echo "SEARXNG_SECRET=$$(openssl rand -hex 32)"
 	@echo "SANDBOX_TOKEN=$$(openssl rand -hex 32)"
 	@echo "VOICE_TOKEN=$$(openssl rand -hex 32)"
+	@echo "EGRESS_ENFORCER_DB_PASSWORD=$$(openssl rand -hex 32)"
+	@echo "DASHBOARD_TOKEN=$$(openssl rand -hex 32)"
 
 sh-agent: ## Open a shell in the agent container
 	$(COMPOSE) exec agent bash
@@ -117,4 +119,4 @@ export-skills: ## Copy USER_ID's skills (+ sandbox code) into DEST/agent/seed fo
 	@echo "→ exported skills to $(DEST)/agent/seed (memories NOT included)"
 
 nuke: ## DESTRUCTIVE: stop and delete containers AND all volumes/data
-	$(COMPOSE) --profile qdrant --profile voice down -v
+	$(COMPOSE) --profile qdrant --profile voice --profile tor down -v

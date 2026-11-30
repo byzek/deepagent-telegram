@@ -1,4 +1,5 @@
 from app.tools.deliberate import build_deliberate_tools
+from app.tools.egress import build_egress_tools
 from app.tools.files import build_file_tools
 from app.tools.image import build_image_tools
 from app.tools.memory import build_memory_tools
@@ -10,6 +11,7 @@ from app.tools.skills import build_skill_tools
 
 __all__ = [
     "build_deliberate_tools",
+    "build_egress_tools",
     "build_file_tools",
     "build_image_tools",
     "build_search_tools",

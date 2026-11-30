@@ -13,6 +13,7 @@ import logging
 import httpx
 from langchain_core.tools import tool
 
+from app import egress
 from app.config import settings
 
 log = logging.getLogger(__name__)
@@ -32,7 +33,11 @@ def _format_results(items: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def build_search_tools() -> list:
+def _with_note(text: str, note: str) -> str:
+    return f"{text}\n\n{note}" if note else text
+
+
+def build_search_tools(pool=None) -> list:
     tools: list = []
 
     @tool
@@ -46,6 +51,8 @@ def build_search_tools() -> list:
             "safesearch": "0",
             "language": "en",
         }
+        egress.mark(f"web_search: {query}", untrusted=True)
+        since = egress.now()
         try:
             async with httpx.AsyncClient(timeout=20) as client:
                 resp = await client.get(f"{settings.searxng_url}/search", params=params)
@@ -53,8 +60,11 @@ def build_search_tools() -> list:
                 data = resp.json()
         except Exception as exc:  # noqa: BLE001 - surface a usable message to the model
             log.warning("SearXNG search failed: %s", exc)
-            return f"SEARXNG_ERROR: {exc}. Try brave_search instead."
-        return _format_results(data.get("results", []))
+            text = f"SEARXNG_ERROR: {exc}. Try brave_search instead."
+        else:
+            text = _format_results(data.get("results", []))
+        return _with_note(text, await egress.notes_since(pool, since, ("searxng",),
+                                                         context=f'searching "{query[:200]}"'))
 
     tools.append(web_search)
 
@@ -70,6 +80,8 @@ def build_search_tools() -> list:
                 "X-Subscription-Token": settings.brave_api_key,
             }
             params = {"q": query, "count": _MAX_RESULTS}
+            egress.mark(f"brave_search: {query}", untrusted=True)
+            since = egress.now()
             try:
                 async with httpx.AsyncClient(timeout=20) as client:
                     resp = await client.get(
@@ -81,7 +93,8 @@ def build_search_tools() -> list:
                     data = resp.json()
             except Exception as exc:  # noqa: BLE001
                 log.warning("Brave search failed: %s", exc)
-                return f"BRAVE_ERROR: {exc}"
+                return _with_note(f"BRAVE_ERROR: {exc}",
+                                  await egress.notes_since(pool, since, ("agent",)))
             results = (data.get("web") or {}).get("results", [])
             return _format_results(results)
 

@@ -1,0 +1,126 @@
+"""Dashboard egress approvals: token-gated decisions, revocation, listing.
+
+Run:  cd dashboard && uv run -p 3.12 --with-requirements requirements.txt --with httpx python tests/test_egress.py
+"""
+from __future__ import annotations
+
+import contextlib
+import os
+import sys
+from datetime import datetime, timezone
+
+os.environ.setdefault("DATABASE_URL", "postgresql://unused")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import app as dash  # noqa: E402
+
+T = datetime(2026, 11, 29, tzinfo=timezone.utc)
+
+
+class Cur:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    async def fetchall(self):
+        return self.rows
+
+
+class Conn:
+    def __init__(self):
+        self.pending = {7: dict(source="sandbox", host="pypi.org", port=443)}
+        self.sql: list[tuple[str, tuple]] = []
+
+    @contextlib.asynccontextmanager
+    async def transaction(self):
+        yield
+
+    async def execute(self, sql, params=()):
+        s = " ".join(sql.split())
+        self.sql.append((s, params))
+        if s.startswith("SELECT source, host, port FROM egress_request"):
+            r = self.pending.get(params[0])
+            return Cur([r] if r else [])
+        if s.startswith("UPDATE egress_request SET status"):
+            self.pending.pop(params[2], None)
+        if s.startswith("UPDATE egress_rule SET expires_at"):
+            return Cur([{"id": params[0]}] if params[0] == 3 else [])
+        if s.startswith("SELECT"):
+            return Cur([])
+        return Cur([])
+
+
+class Pool:
+    def __init__(self):
+        self.conn = Conn()
+
+    @contextlib.asynccontextmanager
+    async def connection(self):
+        yield self.conn
+
+
+def _client(token="s3cret-token-value"):
+    dash.DASHBOARD_TOKEN = token
+    dash._pool = Pool()
+    return TestClient(dash.app), dash._pool.conn
+
+
+def test_decide_requires_token():
+    c, conn = _client()
+    assert c.post("/api/egress/7/decide", json={"action": "once"}).status_code == 401
+    assert c.post("/api/egress/7/decide", json={"action": "once"},
+                  headers={"X-Dashboard-Token": "wrong"}).status_code == 401
+    assert 7 in conn.pending
+
+
+def test_decide_disabled_without_configured_token():
+    c, conn = _client(token="")
+    r = c.post("/api/egress/7/decide", json={"action": "once"}, headers={"X-Dashboard-Token": ""})
+    assert r.status_code == 403 and 7 in conn.pending
+
+
+def test_decide_once_creates_expiring_rule():
+    c, conn = _client()
+    r = c.post("/api/egress/7/decide", json={"action": "once"},
+               headers={"X-Dashboard-Token": "s3cret-token-value"})
+    assert r.status_code == 200 and r.json()["status"] == "approved"
+    [ins] = [p for s, p in conn.sql if s.startswith("INSERT INTO egress_rule")]
+    assert ins[:4] == ("sandbox", "pypi.org", 443, "allow") and ins[4] is not None
+    assert ins[5] == "dashboard" and ins[6] == 7
+    r = c.post("/api/egress/7/decide", json={"action": "deny"},
+               headers={"X-Dashboard-Token": "s3cret-token-value"})
+    assert r.status_code == 409
+
+
+def test_decide_rejects_unknown_action():
+    c, _ = _client()
+    r = c.post("/api/egress/7/decide", json={"action": "everything"},
+               headers={"X-Dashboard-Token": "s3cret-token-value"})
+    assert r.status_code == 422
+
+
+def test_revoke_expires_rule():
+    c, conn = _client()
+    h = {"X-Dashboard-Token": "s3cret-token-value"}
+    assert c.post("/api/egress/rules/3/revoke", headers=h).status_code == 200
+    assert c.post("/api/egress/rules/4/revoke", headers=h).status_code == 404
+    assert c.post("/api/egress/rules/3/revoke").status_code == 401
+
+
+def test_listing_is_read_only_and_survives_missing_tables():
+    c, conn = _client()
+    d = c.get("/api/egress").json()
+    assert set(d) >= {"pending", "recent", "rules", "health", "alerts", "can_decide"}
+    assert d["can_decide"] is True
+    assert all(s.startswith("SELECT") for s, _ in conn.sql)
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok", name)

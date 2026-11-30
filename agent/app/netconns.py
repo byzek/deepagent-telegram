@@ -28,7 +28,7 @@ _STATES = {"01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV", "04": "FIN_W
 _OPEN = {"ESTABLISHED", "SYN_SENT", "SYN_RECV"}
 # Compose service names resolved to label internal peers.
 SERVICES = ("postgres", "searxng", "valkey", "sandbox", "tor", "qdrant", "dashboard",
-            "agent", "host.docker.internal")
+            "agent", "enforcer", "edge", "voice", "host.docker.internal")
 
 DDL = """
 CREATE TABLE IF NOT EXISTS net_conn (

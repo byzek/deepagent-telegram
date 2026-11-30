@@ -9,13 +9,14 @@ import logging
 
 from langchain.tools import ToolRuntime, tool
 
+from app import egress
 from app.config import settings
 from app.skills_install import install_skills
 
 log = logging.getLogger(__name__)
 
 
-def build_skill_tools() -> list:
+def build_skill_tools(pool=None) -> list:
     @tool
     async def install_skill(source: str, runtime: ToolRuntime) -> str:
         """Install reusable skills — including their runnable code — from an
@@ -35,6 +36,8 @@ def build_skill_tools() -> list:
         SKILL.md) install as playbooks only. Installing overwrites (updates) a
         skill of the same name. Returns the installed skills and where they live."""
         user_id = runtime.context.user_id
+        egress.mark(f"install_skill: {source}", untrusted=True)
+        since = egress.now()
         try:
             installed = await install_skills(
                 runtime.store, user_id, source,
@@ -46,7 +49,8 @@ def build_skill_tools() -> list:
             return f"BAD_SOURCE: {exc}"
         except Exception as exc:  # noqa: BLE001 - surface as tool output, never crash the turn
             log.warning("install_skill failed for %r: %s", source, exc)
-            return f"INSTALL_ERROR: {exc}"
+            note = await egress.notes_since(pool, since, ("agent",))
+            return f"INSTALL_ERROR: {exc}" + (f"\n\n{note}" if note else "")
 
         if not installed:
             return f"NO_SKILLS_FOUND in {source!r} (looked for SKILL.md / *.md)."

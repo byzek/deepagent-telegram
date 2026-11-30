@@ -14,6 +14,7 @@ from contextvars import ContextVar
 import httpx
 from langchain_core.tools import tool
 
+from app import egress
 from app.config import settings
 
 log = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ _MAX_STEPS = 8
 outbox: ContextVar[list[bytes] | None] = ContextVar("image_outbox", default=None)
 
 
-def build_image_tools() -> list:
+def build_image_tools(pool=None) -> list:
     if not (settings.cloudflare_account_id and settings.cloudflare_api_token):
         log.info("CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN not set — generate_image disabled.")
         return []
@@ -45,6 +46,8 @@ def build_image_tools() -> list:
         )
         headers = {"Authorization": f"Bearer {settings.cloudflare_api_token}"}
         body = {"prompt": prompt, "steps": max(1, min(steps, _MAX_STEPS))}
+        egress.mark("generate_image")
+        since = egress.now()
         try:
             async with httpx.AsyncClient(timeout=120) as client:
                 resp = await client.post(url, headers=headers, json=body)
@@ -52,7 +55,8 @@ def build_image_tools() -> list:
                 data = base64.b64decode(resp.json()["result"]["image"])
         except Exception as exc:  # noqa: BLE001 - surface a usable message to the model
             log.warning("Cloudflare image generation failed: %s", exc)
-            return f"IMAGE_ERROR: {exc}"
+            note = await egress.notes_since(pool, since, ("agent",))
+            return f"IMAGE_ERROR: {exc}" + (f"\n\n{note}" if note else "")
         box.append(data)
         return "Image generated; it will be attached to your reply."
 

@@ -12,7 +12,7 @@ import base64
 import logging
 from dataclasses import dataclass, field
 
-from app import threads
+from app import egress, threads
 from app.agent import Context
 from app.config import settings
 from app.deliberate import split_trigger, wrap_turn
@@ -87,6 +87,7 @@ async def handle_turn(
     attached: list[Attachment] = []
     token = outbox.set(generated)
     ftoken = files.outbox.set(attached)
+    etoken = egress.begin_turn(question if triggered else text)
     try:
         result = await asyncio.wait_for(
             ctx.agent.ainvoke(
@@ -97,6 +98,7 @@ async def handle_turn(
             timeout=settings.llm_hard_timeout or None,
         )
     finally:
+        egress.end_turn(etoken)
         files.outbox.reset(ftoken)
         outbox.reset(token)
     reply = Reply(extract_text(result), generated, files=attached)

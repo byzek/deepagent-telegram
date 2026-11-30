@@ -1,24 +1,30 @@
 """Local metrics dashboard.
 
-Read-only view over the agent's Postgres metrics tables. No privileged access:
-it never touches the Docker socket or other containers' /proc — the agent writes
-network samples into the DB and this just visualizes them.
+A view over the agent's Postgres tables. No privileged access: it never touches
+the Docker socket or other containers' /proc — the agent writes network samples
+into the DB and this just visualizes them. The only writes are egress
+approvals/revocations, which require the `X-Dashboard-Token` header.
 
-Served on the internal port 8000; compose publishes it to 127.0.0.1 only.
+Served on the internal port 8000; the `edge` service publishes it to 127.0.0.1.
 """
 from __future__ import annotations
 
+import hmac
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from typing import Literal
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+from pydantic import BaseModel
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 MEMORY_BACKEND = os.environ.get("MEMORY_BACKEND", "pgvector")
+# Required for approving/revoking egress; empty = the egress panel is read-only.
+DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 
 # --- Cost comparison (self-hosted vs cloud) ---------------------------------
 # The whole point of running your own model is not paying per token. To make
@@ -217,6 +223,89 @@ async def catalog():
     return JSONResponse({"ts": rows[0]["ts"].isoformat(), **rows[0]["data"]})
 
 
+_ONCE = timedelta(minutes=15)
+_DECISIONS = {"once": ("allow", "approved"), "always": ("allow", "approved"), "deny": ("deny", "denied")}
+
+
+def _require_token(token: str | None) -> None:
+    if not DASHBOARD_TOKEN:
+        raise HTTPException(403, "approvals disabled: set DASHBOARD_TOKEN")
+    if not token or not hmac.compare_digest(token.encode(), DASHBOARD_TOKEN.encode()):
+        raise HTTPException(401, "bad X-Dashboard-Token")
+
+
+async def _safe_rows(sql: str, params=()):
+    try:
+        return await _rows(sql, params)
+    except Exception:  # table not created yet (agent hasn't booted)
+        return []
+
+
+@app.get("/api/egress")
+async def egress():
+    cols = ("id, source, host, port, status, attempts, first_attempt, last_attempt, justification,"
+            " provenance, context, decided_by, decided_at")
+    pending = await _safe_rows(f"SELECT {cols} FROM egress_request WHERE status = 'pending'"
+                               " ORDER BY id DESC LIMIT 100")
+    recent = await _safe_rows(f"SELECT {cols} FROM egress_request WHERE status <> 'pending'"
+                              " ORDER BY last_attempt DESC LIMIT 50")
+    rules = await _safe_rows("SELECT id, source, host, port, action, expires_at, created_at, created_by"
+                             " FROM egress_rule WHERE expires_at IS NULL OR expires_at > now()"
+                             " ORDER BY id DESC LIMIT 200")
+    health = await _safe_rows("SELECT component, boot_id, extract(epoch FROM now() - ts) AS age"
+                              " FROM egress_heartbeat")
+    alerts = await _safe_rows("SELECT component, kind, detail, ts FROM egress_alert"
+                              " ORDER BY id DESC LIMIT 20")
+    for r in [*pending, *recent, *rules, *alerts]:
+        for k, v in r.items():
+            if isinstance(v, datetime):
+                r[k] = v.isoformat()
+    return JSONResponse({"pending": pending, "recent": recent, "rules": rules,
+                         "health": [{**h, "age": float(h["age"])} for h in health],
+                         "alerts": alerts, "can_decide": bool(DASHBOARD_TOKEN)})
+
+
+class Decision(BaseModel):
+    action: Literal["once", "always", "deny"]
+
+
+@app.post("/api/egress/{request_id}/decide")
+async def egress_decide(request_id: int, body: Decision,
+                        x_dashboard_token: str | None = Header(default=None)):
+    _require_token(x_dashboard_token)
+    rule_action, status = _DECISIONS[body.action]
+    expires = datetime.now(timezone.utc) + _ONCE if body.action == "once" else None
+    async with _pool.connection() as conn:
+        async with conn.transaction():
+            row = await (await conn.execute(
+                "SELECT source, host, port FROM egress_request WHERE id = %s AND status = 'pending'"
+                " FOR UPDATE", (request_id,))).fetchone()
+            if row is None:
+                raise HTTPException(409, "not pending (already decided?)")
+            await conn.execute(
+                "INSERT INTO egress_rule (source, host, port, action, expires_at, created_by, request_id)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (row["source"], row["host"], row["port"], rule_action, expires, "dashboard", request_id),
+            )
+            await conn.execute(
+                "UPDATE egress_request SET status = %s, decided_by = %s, decided_at = now() WHERE id = %s",
+                (status, "dashboard", request_id),
+            )
+    return JSONResponse({"id": request_id, "status": status, "action": body.action})
+
+
+@app.post("/api/egress/rules/{rule_id}/revoke")
+async def egress_revoke(rule_id: int, x_dashboard_token: str | None = Header(default=None)):
+    _require_token(x_dashboard_token)
+    async with _pool.connection() as conn:
+        row = await (await conn.execute(
+            "UPDATE egress_rule SET expires_at = now() WHERE id = %s"
+            " AND (expires_at IS NULL OR expires_at > now()) RETURNING id", (rule_id,))).fetchone()
+    if row is None:
+        raise HTTPException(404, "no active rule")
+    return JSONResponse({"id": rule_id, "revoked": True})
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return HTMLResponse(_HTML)
@@ -260,6 +349,18 @@ _HTML = """<!doctype html>
   <span class="mut">updated <span id="updated">…</span></span>
 </header>
 <main>
+  <div class="panel full" id="egress">
+    <h2>Egress approvals <span class="mut" id="eg_health"></span></h2>
+    <div class="lg">token: <input id="eg_token" type="password" size="24" placeholder="DASHBOARD_TOKEN">
+      <span id="eg_msg"></span></div>
+    <table id="eg_pending" style="margin-top:10px"></table>
+    <h2 style="margin-top:16px">Active rules (approved here or in Telegram; YAML rules live in egress/policy.yaml)</h2>
+    <table id="eg_rules"></table>
+    <h2 style="margin-top:16px">Recent decisions &amp; blocks</h2>
+    <table id="eg_recent"></table>
+    <div id="eg_alerts" class="lg"></div>
+  </div>
+
   <div class="panel full hero">
     <h2>Estimated savings vs cloud</h2>
     <div class="save"><span id="savings">$0.00</span></div>
@@ -489,6 +590,50 @@ async function refreshConns(){
 document.getElementById('connctl').onclick=e=>{const a=e.target.closest('a');if(!a)return;e.preventDefault();
   if(a.dataset.h)connH=+a.dataset.h; if(a.dataset.k)connK=a.dataset.k; refreshConns();};
 refreshConns(); setInterval(refreshConns, 5000);
+
+const tok=document.getElementById('eg_token');
+tok.value=localStorage.getItem('dashboard_token')||'';
+tok.onchange=()=>localStorage.setItem('dashboard_token',tok.value);
+async function egPost(url,body){
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Token':tok.value},body:JSON.stringify(body||{})});
+  const d=await r.json().catch(()=>({}));
+  document.getElementById('eg_msg').textContent=r.ok?'':'✗ '+(d.detail||r.status);
+  refreshEgress();
+}
+function egProv(r){
+  const p=r.provenance||{}, out=[];
+  if(p.untrusted)out.push('<b style="color:#f85149">⚠ untrusted content entered this turn</b>');
+  out.push(r.justification?esc(r.justification):'<span class="mut">no justification yet</span>');
+  if(r.context)out.push('<span class="mut">context:</span> '+esc(r.context));
+  if(p.user_message)out.push('<span class="mut">user:</span> '+esc(p.user_message));
+  if(p.trigger)out.push('<span class="mut">trigger:</span> <code>'+esc(p.trigger)+'</code>');
+  return out.join('<br>');
+}
+async function refreshEgress(){
+  try{
+    const d=await (await fetch('/api/egress')).json();
+    document.getElementById('eg_health').textContent=d.health.map(h=>`${h.component}: ${h.age<120?'up':'DOWN '+Math.round(h.age)+'s'}`).join(' · ')||'enforcer: no heartbeat';
+    tok.disabled=!d.can_decide; if(!d.can_decide)tok.placeholder='set DASHBOARD_TOKEN to approve here';
+    const pend=document.getElementById('eg_pending');
+    pend.innerHTML='<tr><th>#</th><th>source → destination</th><th style="text-align:left">why</th><th>tries</th><th>last</th><th></th></tr>'
+      +(d.pending.map(r=>`<tr><td>${r.id}</td><td style="text-align:left"><code>${esc(r.source)}</code> → ${esc(r.host)}:${r.port}</td>`
+        +`<td style="text-align:left">${egProv(r)}</td><td>${r.attempts}</td><td>${ago(r.last_attempt)}</td><td>`
+        +(d.can_decide?['once','always','deny'].map(a=>`<button data-id="${r.id}" data-a="${a}">${a==='once'?'15 min':a}</button>`).join(' '):'')
+        +'</td></tr>').join('')||'<tr><td colspan="6" class="mut">nothing waiting</td></tr>');
+    pend.querySelectorAll('button').forEach(b=>b.onclick=()=>egPost(`/api/egress/${b.dataset.id}/decide`,{action:b.dataset.a}));
+    const rules=document.getElementById('eg_rules');
+    rules.innerHTML='<tr><th>#</th><th>source → destination</th><th>action</th><th>expires</th><th>by</th><th></th></tr>'
+      +(d.rules.map(r=>`<tr><td>${r.id}</td><td style="text-align:left"><code>${esc(r.source)}</code> → ${esc(r.host)}:${r.port}</td>`
+        +`<td>${r.action}</td><td>${r.expires_at?new Date(r.expires_at).toLocaleTimeString():'never'}</td><td>${esc(r.created_by)}</td>`
+        +`<td>${d.can_decide?`<button data-id="${r.id}">revoke</button>`:''}</td></tr>`).join('')||'<tr><td colspan="6" class="mut">none</td></tr>');
+    rules.querySelectorAll('button').forEach(b=>b.onclick=()=>egPost(`/api/egress/rules/${b.dataset.id}/revoke`));
+    table(document.getElementById('eg_recent'),d.recent.map(r=>({...r,__d:`${r.source} → ${r.host}:${r.port}`})),[
+      {h:'#',k:'id',f:v=>v},{h:'destination',k:'__d',f:esc},{h:'status',k:'status',f:esc},{h:'by',k:'decided_by',f:v=>esc(v||'policy')},
+      {h:'tries',k:'attempts',f:fmtInt},{h:'last',k:'last_attempt',f:ago}]);
+    document.getElementById('eg_alerts').innerHTML=d.alerts.map(a=>`⚠ ${esc(a.component)} ${esc(a.kind)}: ${esc(a.detail)} (${ago(a.ts)} ago)`).join('<br>');
+  }catch(e){console.error(e);}
+}
+refreshEgress(); setInterval(refreshEgress, 3000);
 </script>
 </body></html>
 """

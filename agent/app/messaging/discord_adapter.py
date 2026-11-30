@@ -130,7 +130,8 @@ async def _deliver(channel, reply) -> list[int]:
 async def start(ctx):
     intents = discord.Intents.default()
     intents.message_content = True
-    client = _Client(ctx, intents=intents)
+    # aiohttp ignores HTTPS_PROXY, so pass the egress proxy explicitly.
+    client = _Client(ctx, intents=intents, proxy=settings.egress_proxy or None)
     task = asyncio.create_task(client.start(settings.discord_bot_token))
     return client, task
 

@@ -9,6 +9,8 @@
 #   tor       SOCKS5 proxy for optional CAPTCHA/rate-limit evasion
 #   sandbox   Isolated code-execution service driven by the agent
 #   voice     OPTIONAL (profile 'voice'): Whisper STT + Piper TTS for voice notes
+#   enforcer  The only way out: egress proxy, deny by default, human approvals
+#   edge      Publishes the dashboard + SearXNG UI to the host (nothing else can)
 #
 # Bring it up with:  docker compose up -d --build
 # =============================================================================
@@ -16,11 +18,36 @@
 x-restart: &restart
   restart: unless-stopped
 
+# Proxy settings for services whose outbound traffic goes through the enforcer.
+# Both spellings: curl only reads lowercase http_proxy.
+x-proxy: &proxy
+  HTTP_PROXY: http://enforcer:3128
+  HTTPS_PROXY: http://enforcer:3128
+  http_proxy: http://enforcer:3128
+  https_proxy: http://enforcer:3128
+
 networks:
-  # Everything shares one user-defined bridge. Nothing is published to the host
-  # except the optional SearXNG debug UI (bound to localhost only).
+  # Every service network is `internal`: no route to the internet or the LAN,
+  # only to the other members. The enforcer is the one container also on
+  # `egressnet`, so all outbound traffic is a proxy request it can refuse.
+  # Subnets are fixed so the enforcer/edge firewall rules can name them; after
+  # changing one, `docker compose down` before `up`.
   agentnet:
-    driver: bridge
+    internal: true
+    ipam:
+      config: [{subnet: "${AGENTNET_SUBNET:-172.30.10.0/24}"}]
+  # The sandbox sees only the agent (which drives it) and the enforcer.
+  sandboxnet:
+    internal: true
+    ipam:
+      config: [{subnet: "${SANDBOXNET_SUBNET:-172.30.11.0/24}"}]
+  egressnet:
+    ipam:
+      config: [{subnet: "${EGRESSNET_SUBNET:-172.30.12.0/24}"}]
+  # Only `edge` sits here, so only it can publish host ports.
+  publishnet:
+    ipam:
+      config: [{subnet: "${PUBLISHNET_SUBNET:-172.30.13.0/24}"}]
 
 volumes:
   pgdata:
@@ -76,11 +103,13 @@ services:
     cap_drop: ["ALL"]
 
   # ---------------------------------------------------------------------------
-  # Tor — SOCKS5 proxy (used only if you enable proxies in searxng/settings.yml)
+  # Tor — OPTIONAL (profile 'tor'). It needs raw connections to relays, which
+  # the enforcer doesn't carry, so it can't reach the network in this setup.
   # ---------------------------------------------------------------------------
   tor:
     image: dperson/torproxy:latest
     <<: *restart
+    profiles: ["tor"]
     networks: [agentnet]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
@@ -106,10 +135,9 @@ services:
       # Read-write so the image entrypoint can inject SEARXNG_SECRET into
       # settings.yml on first boot. See README if your image doesn't auto-inject.
       - ./searxng:/etc/searxng
+    # Engine traffic goes through the enforcer (outgoing.proxies in
+    # searxng/settings.yml); the debug UI is published by `edge`.
     networks: [agentnet]
-    ports:
-      # Debug UI on the host, localhost-only. Comment out to fully seal it.
-      - "127.0.0.1:${SEARXNG_PORT:-8888}:8080"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
       interval: 10s
@@ -126,12 +154,15 @@ services:
     build: ./sandbox
     <<: *restart
     environment:
+      <<: *proxy
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
       SANDBOX_TOKEN: ${SANDBOX_TOKEN}
       SANDBOX_TIMEOUT: ${SANDBOX_TIMEOUT:-120}
       OP_SERVICE_ACCOUNT_TOKEN: ${OP_SERVICE_ACCOUNT_TOKEN}
     volumes:
       - sandbox_workspace:/workspace
-    networks: [agentnet]
+    networks: [sandboxnet]
     # tini as PID 1 reaps orphaned children; without it zombies pile up
     # against pids_limit until the container is restarted.
     init: true
@@ -174,6 +205,9 @@ services:
     <<: *restart
     profiles: ["voice"]
     environment:
+      <<: *proxy
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
       VOICE_TOKEN: ${VOICE_TOKEN}
       WHISPER_MODEL: ${WHISPER_MODEL:-large-v3-turbo}
       WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
@@ -195,7 +229,8 @@ services:
       retries: 10
 
   # ---------------------------------------------------------------------------
-  # Dashboard — local metrics UI (read-only over Postgres). localhost-only.
+  # Dashboard — metrics UI + egress approvals (writes need DASHBOARD_TOKEN).
+  # Published by `edge`.
   # ---------------------------------------------------------------------------
   dashboard:
     build: ./dashboard
@@ -210,10 +245,69 @@ services:
       CLOUD_COMPARE_MODEL: ${CLOUD_COMPARE_MODEL:-gpt-4o}
       CLOUD_INPUT_PER_1M: ${CLOUD_INPUT_PER_1M:-2.50}
       CLOUD_OUTPUT_PER_1M: ${CLOUD_OUTPUT_PER_1M:-10.00}
+      DASHBOARD_TOKEN: ${DASHBOARD_TOKEN:-}
     networks: [agentnet]
-    ports:
-      - "${DASHBOARD_PORT:-8899}:8000"
     security_opt: ["no-new-privileges:true"]
+
+  # ---------------------------------------------------------------------------
+  # Enforcer — the only container with a route out. Every outbound connection
+  # is a proxy request checked against egress/rules/policy.yaml, the baked-in
+  # deny feed and human approvals; anything else is refused and logged for
+  # approval. Connects to Postgres as the least-privilege `egress_enforcer`
+  # role, which the agent creates on boot.
+  # ---------------------------------------------------------------------------
+  enforcer:
+    build: ./egress
+    <<: *restart
+    command: ["enforcer"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://egress_enforcer:${EGRESS_ENFORCER_DB_PASSWORD:?set EGRESS_ENFORCER_DB_PASSWORD (make secrets)}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
+      EGRESS_INTERNAL_SUBNETS: ${AGENTNET_SUBNET:-172.30.10.0/24}, ${SANDBOXNET_SUBNET:-172.30.11.0/24}
+      EGRESS_UPLOAD_CAP: ${EGRESS_UPLOAD_CAP:-10485760}
+    volumes:
+      - ./egress/rules:/etc/egress:ro
+    # The LLM server on the host is reached through here (policy.yaml rule).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [agentnet, sandboxnet, egressnet]
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m
+    # Only to load its nftables rules; entrypoint.sh drops all of them.
+    cap_drop: ["ALL"]
+    cap_add: ["NET_ADMIN", "SETUID", "SETGID", "SETPCAP"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 256m
+
+  # ---------------------------------------------------------------------------
+  # Edge — publishes the dashboard and the SearXNG UI. Its firewall only lets it
+  # connect into agentnet. Set DASHBOARD_BIND=0.0.0.0 for LAN access.
+  # ---------------------------------------------------------------------------
+  edge:
+    build: ./egress
+    <<: *restart
+    command: ["edge"]
+    environment:
+      EDGE_ROUTES: 8899=dashboard:8000,8888=searxng:8080
+      EGRESS_INTERNAL_SUBNETS: ${AGENTNET_SUBNET:-172.30.10.0/24}
+    ports:
+      - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-8899}:8899"
+      - "127.0.0.1:${SEARXNG_PORT:-8888}:8888"
+    networks: [agentnet, publishnet]
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m
+    cap_drop: ["ALL"]
+    cap_add: ["NET_ADMIN", "SETUID", "SETGID", "SETPCAP"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
 
   # ---------------------------------------------------------------------------
   # Agent — the brain: Deep Agent + chat front-ends (Telegram/Discord)
@@ -228,13 +322,16 @@ services:
         condition: service_healthy
       sandbox:
         condition: service_healthy
+      enforcer:
+        condition: service_started
     env_file: .env
     environment:
+      <<: *proxy
+      # Internal services are reached directly; everything else (Telegram, the
+      # LLM on host.docker.internal, cloud APIs) goes through the enforcer.
+      NO_PROXY: &noproxy localhost,127.0.0.1,postgres,searxng,sandbox,voice,qdrant,dashboard,valkey
+      no_proxy: *noproxy
       # Recompute the DB URL here so the app doesn't have to.
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
-    # Makes `host.docker.internal` resolve on Linux (already works on Docker
-    # Desktop for Mac/Windows). This is how the agent reaches your LLM.
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    networks: [agentnet]
+    networks: [agentnet, sandboxnet]
     security_opt: ["no-new-privileges:true"]

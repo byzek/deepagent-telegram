@@ -126,6 +126,18 @@ class Settings:
     sandbox_token: str = os.environ.get("SANDBOX_TOKEN", "")
     sandbox_timeout: int = int(os.environ.get("SANDBOX_TIMEOUT", "120"))
 
+    # --- Egress (the `enforcer` proxy is the only way out) ------------------------
+    # Set by compose on agent/sandbox/voice; empty = no proxy (local dev).
+    egress_proxy: str = field(default_factory=lambda: os.environ.get("HTTPS_PROXY", ""))
+    # Telegram users who get approval requests; default: everyone allowed to chat.
+    egress_approver_ids: frozenset[int] = field(
+        default_factory=lambda: _split_ids(
+            os.environ.get("EGRESS_APPROVER_IDS") or os.environ.get("ALLOWED_TELEGRAM_USER_IDS", "")
+        )
+    )
+    # The agent creates the enforcer's least-privilege DB role with this password.
+    egress_enforcer_db_password: str = os.environ.get("EGRESS_ENFORCER_DB_PASSWORD", "")
+
     # --- Metrics -------------------------------------------------------------
     net_sample_interval: float = float(os.environ.get("NET_SAMPLE_INTERVAL", "5"))
     catalog_interval: float = float(os.environ.get("CATALOG_INTERVAL", "60"))

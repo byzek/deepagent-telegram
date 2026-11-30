@@ -7,12 +7,13 @@ import functools
 import logging
 
 import telegramify_markdown
-from telegram import Message, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -20,7 +21,7 @@ from telegram.ext import (
     filters,
 )
 
-from app import practice, reflect, russian, threads, voice
+from app import egress, practice, reflect, russian, threads, voice
 from app.config import settings
 from app.messaging.dispatch import chunk, handle_turn
 
@@ -344,10 +345,15 @@ async def _on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     file = await context.bot.get_file(media.file_id)
     data = bytes(await file.download_as_bytearray())
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+    since = egress.now()
     try:
         text = await voice.transcribe(data)
     except Exception as exc:  # noqa: BLE001
         log.exception("transcription failed")
+        blocked = await egress.blocked_since(_ctx(context).pool, since, ("voice",))
+        if blocked:
+            await _run_turn(update, context, egress.voice_blocked_prompt(blocked), spoken=True)
+            return
         await _send(update.message, f"I couldn't transcribe that: {exc}")
         return
     if not text:
@@ -356,8 +362,57 @@ async def _on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _run_turn(update, context, text, spoken=True)
 
 
+_EGRESS_BUTTONS = (("once", "Allow 15 min"), ("always", "Allow always"), ("deny", "Deny"))
+_EGRESS_DONE = {"once": "approved for 15 minutes", "always": "approved (always)", "deny": "denied"}
+
+
+def approval_keyboard(request_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=f"egress:{request_id}:{a}")
+                                  for a, label in _EGRESS_BUTTONS]])
+
+
+def parse_egress_callback(data: str) -> tuple[int, str] | None:
+    parts = (data or "").split(":")
+    if len(parts) != 3 or parts[0] != "egress" or not parts[1].isdigit() or parts[2] not in _EGRESS_DONE:
+        return None
+    return int(parts[1]), parts[2]
+
+
+async def notify_egress_request(app: Application, req: dict) -> None:
+    text = egress.format_request(req)
+    for uid in settings.egress_approver_ids:
+        try:
+            await app.bot.send_message(uid, text, reply_markup=approval_keyboard(req["id"]))
+        except Exception:  # noqa: BLE001 - one unreachable approver shouldn't block the rest
+            log.exception("egress approval DM to %s failed", uid)
+
+
+async def notify_egress_text(app: Application, text: str) -> None:
+    for uid in settings.egress_approver_ids:
+        try:
+            await app.bot.send_message(uid, text)
+        except Exception:  # noqa: BLE001
+            log.exception("egress alert DM to %s failed", uid)
+
+
+async def _on_egress_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if q.from_user.id not in settings.egress_approver_ids:
+        await q.answer("Not an egress approver.", show_alert=True)
+        return
+    parsed = parse_egress_callback(q.data)
+    if parsed is None:
+        await q.answer("Unknown action.")
+        return
+    rid, action = parsed
+    done = await egress.decide(_ctx(context).pool, rid, action, f"telegram:{q.from_user.id}")
+    await q.answer()
+    status = _EGRESS_DONE[action] if done else "already decided elsewhere"
+    await q.edit_message_text(f"{q.message.text}\n\n→ {status}")
+
+
 def _build(ctx) -> Application:
-    app = (
+    builder = (
         ApplicationBuilder()
         .token(settings.telegram_bot_token)
         # Generous HTTP timeouts so sending replies (or a slow Bot API) doesn't
@@ -366,8 +421,10 @@ def _build(ctx) -> Application:
         .read_timeout(30)
         .write_timeout(30)
         .pool_timeout(30)
-        .build()
     )
+    if settings.egress_proxy:
+        builder = builder.proxy(settings.egress_proxy).get_updates_proxy(settings.egress_proxy)
+    app = builder.build()
     app.bot_data["ctx"] = ctx
     app.add_handler(CommandHandler("start", _start))
     app.add_handler(CommandHandler("help", _help))
@@ -379,6 +436,7 @@ def _build(ctx) -> Application:
     app.add_handler(CommandHandler("feedback", _feedback))
     app.add_handler(CommandHandler("reflect", _reflect))
     app.add_handler(MessageReactionHandler(_on_reaction))
+    app.add_handler(CallbackQueryHandler(_on_egress_callback, pattern=r"^egress:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _on_message))
     app.add_handler(MessageHandler(filters.PHOTO, _on_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, _on_voice))

@@ -1,0 +1,49 @@
+# Standing egress rules. This directory is mounted read-only into the enforcer
+# and the file is reloaded when it changes (no restart). Anything not allowed here or approved by a
+# human is refused; refusals become requests you approve in Telegram or the
+# dashboard. Hosts in egress/denyfeed.yaml can never be allowed.
+#
+#   source: compose service making the connection (sandbox, agent, searxng,
+#           voice, tor) or "*" for any
+#   host:   exact name, or "*.example.com" for subdomains (not the apex)
+#   ports:  default [80, 443]
+#   allow_private: let the name resolve to a private/LAN address (YAML only;
+#           human approvals never reach private addresses)
+#
+# `deny:` entries win over every allow.
+
+deny: []
+
+allow:
+  # --- agent ---------------------------------------------------------------
+  - {source: agent, host: api.telegram.org, ports: [443]}
+  # The LLM and embeddings servers on the host (ports of LLM_BASE_URL and
+  # EMBEDDINGS_BASE_URL).
+  - {source: agent, host: host.docker.internal, ports: [8080, 8484], allow_private: true}
+  # - {source: agent, host: discord.com, ports: [443]}
+  # - {source: agent, host: gateway.discord.gg, ports: [443]}
+  # - {source: agent, host: api.search.brave.com, ports: [443]}
+  # - {source: agent, host: api.cloudflare.com, ports: [443]}
+  # - {source: agent, host: api.github.com, ports: [443]}
+  # - {source: agent, host: raw.githubusercontent.com, ports: [443]}
+  # - {source: agent, host: codeload.github.com, ports: [443]}
+
+  # --- searxng (engines enabled in searxng/settings.yml) --------------------
+  - {source: searxng, host: www.google.com, ports: [443]}
+  - {source: searxng, host: www.bing.com, ports: [443]}
+  - {source: searxng, host: duckduckgo.com, ports: [443]}
+  - {source: searxng, host: html.duckduckgo.com, ports: [443]}
+  - {source: searxng, host: search.brave.com, ports: [443]}
+  - {source: searxng, host: "*.wikipedia.org", ports: [443]}
+  - {source: searxng, host: query.wikidata.org, ports: [443]}
+
+  # --- sandbox (examples; approving from Telegram is usually better) --------
+  # - {source: sandbox, host: pypi.org, ports: [443]}
+  # - {source: sandbox, host: files.pythonhosted.org, ports: [443]}
+  # 1Password CLI (OP_SERVICE_ACCOUNT_TOKEN):
+  # - {source: sandbox, host: my.1password.com, ports: [443]}
+  # - {source: sandbox, host: "*.1password.com", ports: [443]}
+
+  # --- voice (first run downloads its models) -----------------------------
+  # - {source: voice, host: huggingface.co, ports: [443]}
+  # - {source: voice, host: "*.hf.co", ports: [443]}
