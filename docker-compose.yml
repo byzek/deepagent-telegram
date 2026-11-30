@@ -128,10 +128,6 @@ services:
       valkey:
         condition: service_healthy
     environment:
-      # Engines use outgoing.proxies; this covers its other fetches (ClearURLs rules).
-      <<: *proxy
-      NO_PROXY: localhost,127.0.0.1,valkey
-      no_proxy: localhost,127.0.0.1,valkey
       # Overrides server.secret_key in settings.yml.
       SEARXNG_SECRET: ${SEARXNG_SECRET}
       # Otherwise the entrypoint chowns ./searxng to its own uid on every start,
