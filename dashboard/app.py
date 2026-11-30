@@ -447,6 +447,9 @@ _HTML = """<!doctype html>
   .empty{color:var(--mut);text-align:center!important;padding:22px!important}
   .alert{color:#ffc1bc;background:rgba(248,81,73,.08);border:1px solid #7a2d2a;border-radius:8px;padding:8px 12px;margin-top:8px;font-size:12px}
   .pager{margin-left:auto;display:flex;gap:10px;align-items:center}
+  .split{display:grid;gap:20px;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);align-items:start}
+  @media (max-width:900px){.split{grid-template-columns:1fr}}
+  td code+.mut,td .mut{word-break:break-word}
 </style></head>
 <body>
 <header>
@@ -476,6 +479,7 @@ _HTML = """<!doctype html>
     <table id="eg_pending" class="eg"></table>
   </div>
 
+  <div class="full split">
   <div class="panel">
     <h2>Approved here or in Telegram</h2>
     <p class="hint">Revoke to cut access immediately.</p>
@@ -485,6 +489,7 @@ _HTML = """<!doctype html>
     <h2>Standing policy <span class="mut">egress/rules/policy.yaml</span></h2>
     <p class="hint">Edit the file to change these; the enforcer reloads it.</p>
     <table id="eg_policy"></table>
+  </div>
   </div>
   <div class="full" id="eg_alerts"></div>
 
