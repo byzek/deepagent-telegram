@@ -449,6 +449,7 @@ _HTML = """<!doctype html>
   .pager{margin-left:auto;display:flex;gap:10px;align-items:center}
   .split{display:grid;gap:20px;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);align-items:start}
   @media (max-width:900px){.split{grid-template-columns:1fr}}
+  main.cat th,main.cat td{text-align:left;vertical-align:top}
   td code+.mut,td .mut{word-break:break-word}
 </style></head>
 <body>
@@ -562,9 +563,11 @@ _HTML = """<!doctype html>
   </div>
 </main>
 
-<main data-tab="catalog" hidden>
+<main data-tab="catalog" class="cat" hidden>
+  <div class="full split">
   <div class="panel"><h2>Baked-in tools</h2><table id="tools_baked"></table></div>
   <div class="panel"><h2>Developed tools (sandbox code)</h2><table id="tools_dev"></table></div>
+  </div>
   <div class="panel full"><h2>Skills <span class="mut" id="cat_ts"></span></h2>
     <div class="lg">baked = shipped seed, unchanged · modified = seed the agent edited · learned = acquired since start · deleted = seed removed</div>
     <div id="skills"></div></div>
