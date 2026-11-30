@@ -13,5 +13,6 @@ venv/
 
 # Local data
 data/
+backups/
 *.log
 .DS_Store

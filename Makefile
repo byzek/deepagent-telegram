@@ -21,7 +21,7 @@ endif
 
 .PHONY: help up down build rebuild logs logs-agent ps restart pull \
         config secrets nuke sh-agent sh-sandbox psql search-test \
-        dashboard up-qdrant stats smoke preflight export-skills
+        dashboard up-qdrant stats smoke preflight export-skills backup restore
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -117,6 +117,13 @@ export-skills: ## Copy USER_ID's skills (+ sandbox code) into DEST/agent/seed fo
 	@test -d "$(DEST)/agent/seed" || { echo "ERROR: $(DEST)/agent/seed not found (clone the repo there first)"; exit 1; }
 	$(COMPOSE) run --rm -T agent python -m app.skills_bundle $(USER_ID) | tar -x -C "$(DEST)/agent/seed"
 	@echo "→ exported skills to $(DEST)/agent/seed (memories NOT included)"
+
+backup: ## Snapshot DB, sandbox workspace, qdrant and .env into backups/<timestamp>/
+	./backup.sh backup
+
+restore: ## Restore a snapshot: make restore BACKUP=backups/<timestamp>
+	@test -n "$(BACKUP)" || { echo "usage: make restore BACKUP=backups/<timestamp>"; exit 1; }
+	./backup.sh restore $(BACKUP)
 
 nuke: ## DESTRUCTIVE: stop and delete containers AND all volumes/data
 	$(COMPOSE) --profile qdrant --profile voice --profile tor down -v
