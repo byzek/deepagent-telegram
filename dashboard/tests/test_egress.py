@@ -119,6 +119,30 @@ def test_listing_is_read_only_and_survives_missing_tables():
     assert all(s.startswith("SELECT") for s, _ in conn.sql)
 
 
+def test_listing_includes_policy_yaml_rules():
+    import tempfile
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "policy.yaml")
+    with open(path, "w") as f:
+        f.write("deny:\n  - {source: searxng, host: cdn.jsdelivr.net}\n"
+                "allow:\n  - {source: searxng, host: cse.google.com, ports: [443]}\n"
+                "  - {source: agent, host: host.docker.internal, ports: [8080], allow_private: true}\n")
+    dash.EGRESS_POLICY = path
+    c, _ = _client()
+    rules = c.get("/api/egress").json()["policy_rules"]
+    assert rules[0] == {"action": "deny", "source": "searxng", "host": "cdn.jsdelivr.net",
+                        "ports": [], "allow_private": False}
+    assert rules[1]["host"] == "cse.google.com" and rules[1]["ports"] == [443]
+    assert rules[2]["allow_private"] is True
+
+    dash.EGRESS_POLICY = os.path.join(d, "missing.yaml")
+    assert c.get("/api/egress").json()["policy_rules"] == []
+    with open(path, "w") as f:
+        f.write("allow: [unclosed\n")
+    dash.EGRESS_POLICY = path
+    assert c.get("/api/egress").json()["policy_rules"] == []
+
+
 def test_history_filters_and_pages():
     c, conn = _client()
     d = c.get("/api/egress/history", params={"status": "denied", "source": "voice", "q": "micro",

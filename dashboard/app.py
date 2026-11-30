@@ -20,11 +20,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel
+import yaml
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 MEMORY_BACKEND = os.environ.get("MEMORY_BACKEND", "pgvector")
 # Required for approving/revoking egress; empty = the egress panel is read-only.
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
+EGRESS_POLICY = os.environ.get("EGRESS_POLICY", "/etc/egress/policy.yaml")
 
 # --- Cost comparison (self-hosted vs cloud) ---------------------------------
 # The whole point of running your own model is not paying per token. To make
@@ -241,6 +243,19 @@ async def _safe_rows(sql: str, params=()):
         return []
 
 
+def _policy_rules() -> list[dict]:
+    """Standing rules from egress/rules/policy.yaml (mounted read-only)."""
+    try:
+        with open(EGRESS_POLICY) as f:
+            data = yaml.safe_load(f) or {}
+    except (OSError, yaml.YAMLError):
+        return []
+    return [{"action": action, "source": str(e.get("source", "*")), "host": str(e["host"]),
+             "ports": [int(p) for p in e.get("ports") or []],
+             "allow_private": bool(e.get("allow_private", False))}
+            for action in ("deny", "allow") for e in data.get(action) or [] if isinstance(e, dict)]
+
+
 @app.get("/api/egress")
 async def egress():
     cols = ("id, source, host, port, status, attempts, first_attempt, last_attempt, justification,"
@@ -258,7 +273,7 @@ async def egress():
         for k, v in r.items():
             if isinstance(v, datetime):
                 r[k] = v.isoformat()
-    return JSONResponse({"pending": pending, "rules": rules,
+    return JSONResponse({"pending": pending, "rules": rules, "policy_rules": _policy_rules(),
                          "health": [{**h, "age": float(h["age"])} for h in health],
                          "alerts": alerts, "can_decide": bool(DASHBOARD_TOKEN)})
 
@@ -390,7 +405,7 @@ _HTML = """<!doctype html>
     <div class="lg">token: <input id="eg_token" type="password" size="24" placeholder="DASHBOARD_TOKEN">
       <span id="eg_msg"></span></div>
     <table id="eg_pending" style="margin-top:10px"></table>
-    <h2 style="margin-top:16px">Active rules (approved here or in Telegram; YAML rules live in egress/policy.yaml)</h2>
+    <h2 style="margin-top:16px">Active rules (approvals from here or Telegram, plus egress/rules/policy.yaml)</h2>
     <table id="eg_rules"></table>
     <div id="eg_alerts" class="lg"></div>
   </div>
@@ -672,7 +687,10 @@ async function refreshEgress(){
     rules.innerHTML='<tr><th>#</th><th>source → destination</th><th>action</th><th>expires</th><th>by</th><th></th></tr>'
       +(d.rules.map(r=>`<tr><td>${r.id}</td><td style="text-align:left"><code>${esc(r.source)}</code> → ${esc(r.host)}:${r.port}</td>`
         +`<td>${r.action}</td><td>${r.expires_at?new Date(r.expires_at).toLocaleTimeString():'never'}</td><td>${esc(r.created_by)}</td>`
-        +`<td>${d.can_decide?`<button data-id="${r.id}">revoke</button>`:''}</td></tr>`).join('')||'<tr><td colspan="6" class="mut">none</td></tr>');
+        +`<td>${d.can_decide?`<button data-id="${r.id}">revoke</button>`:''}</td></tr>`).join('')
+      +d.policy_rules.map(r=>`<tr><td class="mut">yaml</td><td style="text-align:left"><code>${esc(r.source)}</code> → ${esc(r.host)}:${r.ports.length?r.ports.join(','):'any'}${r.allow_private?' <span class="mut">(private ok)</span>':''}</td>`
+        +`<td>${esc(r.action)}</td><td>never</td><td>policy.yaml</td><td class="mut">edit file</td></tr>`).join('')
+      ||'<tr><td colspan="6" class="mut">none</td></tr>');
     rules.querySelectorAll('button').forEach(b=>b.onclick=()=>egPost(`/api/egress/rules/${b.dataset.id}/revoke`));
     document.getElementById('eg_alerts').innerHTML=d.alerts.map(a=>`⚠ ${esc(a.component)} ${esc(a.kind)}: ${esc(a.detail)} (${ago(a.ts)} ago)`).join('<br>');
   }catch(e){console.error(e);}

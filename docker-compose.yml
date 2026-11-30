@@ -255,6 +255,9 @@ services:
       CLOUD_INPUT_PER_1M: ${CLOUD_INPUT_PER_1M:-2.50}
       CLOUD_OUTPUT_PER_1M: ${CLOUD_OUTPUT_PER_1M:-10.00}
       DASHBOARD_TOKEN: ${DASHBOARD_TOKEN:-}
+    # Shown in the egress panel's active rules.
+    volumes:
+      - ./egress/rules:/etc/egress:ro
     networks: [agentnet]
     security_opt: ["no-new-privileges:true"]
 
