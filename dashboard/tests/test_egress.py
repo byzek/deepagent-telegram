@@ -114,9 +114,27 @@ def test_revoke_expires_rule():
 def test_listing_is_read_only_and_survives_missing_tables():
     c, conn = _client()
     d = c.get("/api/egress").json()
-    assert set(d) >= {"pending", "recent", "rules", "health", "alerts", "can_decide"}
+    assert set(d) >= {"pending", "rules", "health", "alerts", "can_decide"}
     assert d["can_decide"] is True
     assert all(s.startswith("SELECT") for s, _ in conn.sql)
+
+
+def test_history_filters_and_pages():
+    c, conn = _client()
+    d = c.get("/api/egress/history", params={"status": "denied", "source": "voice", "q": "micro",
+                                             "limit": 10, "offset": 20}).json()
+    assert d["rows"] == [] and d["total"] == 0 and d["limit"] == 10 and d["offset"] == 20
+    [(sel, params)] = [(s, p) for s, p in conn.sql if "FROM egress_request" in s and "LIMIT" in s]
+    assert "q.status = %s" in sel and "q.source = %s" in sel and "ILIKE" in sel
+    assert "justification" in sel and "model_justification" in sel and "LEFT JOIN egress_rule" in sel
+    assert params[:2] == ("denied", "voice") and "%micro%" in params and params[-2:] == (10, 20)
+    assert all(s.startswith("SELECT") for s, _ in conn.sql)
+
+
+def test_history_rejects_bad_filters():
+    c, _ = _client()
+    assert c.get("/api/egress/history", params={"status": "everything"}).status_code == 422
+    assert c.get("/api/egress/history", params={"limit": 100000}).status_code == 422
 
 
 if __name__ == "__main__":

@@ -247,8 +247,6 @@ async def egress():
             " provenance, context, model_justification, decided_by, decided_at")
     pending = await _safe_rows(f"SELECT {cols} FROM egress_request WHERE status = 'pending'"
                                " ORDER BY id DESC LIMIT 100")
-    recent = await _safe_rows(f"SELECT {cols} FROM egress_request WHERE status <> 'pending'"
-                              " ORDER BY last_attempt DESC LIMIT 50")
     rules = await _safe_rows("SELECT id, source, host, port, action, expires_at, created_at, created_by"
                              " FROM egress_rule WHERE expires_at IS NULL OR expires_at > now()"
                              " ORDER BY id DESC LIMIT 200")
@@ -256,13 +254,51 @@ async def egress():
                               " FROM egress_heartbeat")
     alerts = await _safe_rows("SELECT component, kind, detail, ts FROM egress_alert"
                               " ORDER BY id DESC LIMIT 20")
-    for r in [*pending, *recent, *rules, *alerts]:
+    for r in [*pending, *rules, *alerts]:
         for k, v in r.items():
             if isinstance(v, datetime):
                 r[k] = v.isoformat()
-    return JSONResponse({"pending": pending, "recent": recent, "rules": rules,
+    return JSONResponse({"pending": pending, "rules": rules,
                          "health": [{**h, "age": float(h["age"])} for h in health],
                          "alerts": alerts, "can_decide": bool(DASHBOARD_TOKEN)})
+
+
+@app.get("/api/egress/history")
+async def egress_history(
+    status: Literal["pending", "blocked", "approved", "denied"] | None = None,
+    source: str | None = Query(None, max_length=64),
+    q: str | None = Query(None, max_length=200),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    where, params = [], []
+    if status:
+        where.append("q.status = %s")
+        params.append(status)
+    if source:
+        where.append("q.source = %s")
+        params.append(source)
+    if q:
+        where.append("(q.host ILIKE %s OR q.justification ILIKE %s OR q.model_justification ILIKE %s"
+                     " OR q.context ILIKE %s OR q.provenance::text ILIKE %s)")
+        params += [f"%{q}%"] * 5
+    cond = f"WHERE {' AND '.join(where)}" if where else ""
+    rows = await _safe_rows(
+        "SELECT q.id, q.source, q.host, q.port, q.status, q.attempts, q.first_attempt, q.last_attempt,"
+        " q.justification, q.model_justification, q.provenance, q.context, q.decided_by, q.decided_at,"
+        " r.action AS rule_action, r.expires_at AS rule_expires_at,"
+        " (r.id IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at > now())) AS rule_active"
+        f" FROM egress_request q LEFT JOIN egress_rule r ON r.request_id = q.id {cond}"
+        " ORDER BY q.last_attempt DESC, q.id DESC LIMIT %s OFFSET %s",
+        (*params, limit, offset),
+    )
+    total = await _safe_rows(f"SELECT count(*) AS n FROM egress_request q {cond}", tuple(params))
+    for r in rows:
+        for k, v in r.items():
+            if isinstance(v, datetime):
+                r[k] = v.isoformat()
+    return JSONResponse({"rows": rows, "total": total[0]["n"] if total else 0,
+                         "limit": limit, "offset": offset})
 
 
 class Decision(BaseModel):
@@ -356,9 +392,18 @@ _HTML = """<!doctype html>
     <table id="eg_pending" style="margin-top:10px"></table>
     <h2 style="margin-top:16px">Active rules (approved here or in Telegram; YAML rules live in egress/policy.yaml)</h2>
     <table id="eg_rules"></table>
-    <h2 style="margin-top:16px">Recent decisions &amp; blocks</h2>
-    <table id="eg_recent"></table>
     <div id="eg_alerts" class="lg"></div>
+  </div>
+
+  <div class="panel full" id="eg_history">
+    <h2>Egress history: every request, justification and decision</h2>
+    <div class="lg">
+      <select id="eh_status"><option value="">any status</option><option>approved</option><option>denied</option><option>pending</option><option>blocked</option></select>
+      <select id="eh_source"><option value="">any source</option><option>sandbox</option><option>agent</option><option>searxng</option><option>voice</option></select>
+      <input id="eh_q" size="28" placeholder="search host, justification, message">
+      <a href="#" id="eh_prev">‹ newer</a> <span id="eh_page"></span> <a href="#" id="eh_next">older ›</a>
+    </div>
+    <table id="eh_table" style="margin-top:10px"></table>
   </div>
 
   <div class="panel full hero">
@@ -629,13 +674,38 @@ async function refreshEgress(){
         +`<td>${r.action}</td><td>${r.expires_at?new Date(r.expires_at).toLocaleTimeString():'never'}</td><td>${esc(r.created_by)}</td>`
         +`<td>${d.can_decide?`<button data-id="${r.id}">revoke</button>`:''}</td></tr>`).join('')||'<tr><td colspan="6" class="mut">none</td></tr>');
     rules.querySelectorAll('button').forEach(b=>b.onclick=()=>egPost(`/api/egress/rules/${b.dataset.id}/revoke`));
-    table(document.getElementById('eg_recent'),d.recent.map(r=>({...r,__d:`${r.source} → ${r.host}:${r.port}`})),[
-      {h:'#',k:'id',f:v=>v},{h:'destination',k:'__d',f:esc},{h:'status',k:'status',f:esc},{h:'by',k:'decided_by',f:v=>esc(v||'policy')},
-      {h:'tries',k:'attempts',f:fmtInt},{h:'last',k:'last_attempt',f:ago}]);
     document.getElementById('eg_alerts').innerHTML=d.alerts.map(a=>`⚠ ${esc(a.component)} ${esc(a.kind)}: ${esc(a.detail)} (${ago(a.ts)} ago)`).join('<br>');
   }catch(e){console.error(e);}
 }
 refreshEgress(); setInterval(refreshEgress, 3000);
+
+const EH_LIMIT=50; let ehOffset=0;
+const ehColor={approved:'#3fb950',denied:'#f85149',blocked:'#f85149',pending:'#d29922'};
+function ehDecision(r){
+  if(r.status==='blocked')return '<span class="mut">blocked by policy</span>';
+  if(r.status==='pending')return '<span class="mut">waiting</span>';
+  let s=esc(r.decided_by||'')+(r.decided_at?' · '+new Date(r.decided_at).toLocaleString():'');
+  if(r.rule_action)s+='<br><span class="mut">rule: '+esc(r.rule_action)+(r.rule_expires_at?' until '+new Date(r.rule_expires_at).toLocaleString():' (always)')+(r.rule_active?'':' · no longer active')+'</span>';
+  return s;
+}
+async function refreshHistory(){
+  try{
+    const p=new URLSearchParams({limit:EH_LIMIT,offset:ehOffset});
+    for(const [k,id] of [['status','eh_status'],['source','eh_source'],['q','eh_q']]){const v=document.getElementById(id).value.trim();if(v)p.set(k,v);}
+    const d=await (await fetch('/api/egress/history?'+p)).json();
+    document.getElementById('eh_page').textContent=d.total?`${d.offset+1}–${d.offset+d.rows.length} of ${d.total}`:'none';
+    document.getElementById('eh_table').innerHTML='<tr><th>#</th><th>last attempt</th><th>source → destination</th><th>status</th><th style="text-align:left">justification &amp; context</th><th style="text-align:left">decision</th><th>tries</th></tr>'
+      +d.rows.map(r=>`<tr><td>${r.id}</td><td>${new Date(r.last_attempt).toLocaleString()}</td>`
+        +`<td style="text-align:left"><code>${esc(r.source)}</code> → ${esc(r.host)}:${r.port}</td>`
+        +`<td style="color:${ehColor[r.status]||'inherit'}">${esc(r.status)}</td>`
+        +`<td style="text-align:left">${egProv(r)}</td><td style="text-align:left">${ehDecision(r)}</td><td>${r.attempts}</td></tr>`).join('');
+  }catch(e){console.error(e);}
+}
+document.getElementById('eh_prev').onclick=e=>{e.preventDefault();ehOffset=Math.max(0,ehOffset-EH_LIMIT);refreshHistory();};
+document.getElementById('eh_next').onclick=e=>{e.preventDefault();ehOffset+=EH_LIMIT;refreshHistory();};
+for(const id of ['eh_status','eh_source'])document.getElementById(id).onchange=()=>{ehOffset=0;refreshHistory();};
+let ehT; document.getElementById('eh_q').oninput=()=>{clearTimeout(ehT);ehT=setTimeout(()=>{ehOffset=0;refreshHistory();},300);};
+refreshHistory(); setInterval(refreshHistory, 10000);
 </script>
 </body></html>
 """
