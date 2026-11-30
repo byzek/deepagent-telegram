@@ -32,8 +32,15 @@ class Cur:
 
 class Conn:
     def __init__(self):
-        self.pending = {7: dict(source="sandbox", host="pypi.org", port=443)}
+        self.requests = {7: dict(source="sandbox", host="pypi.org", port=443, status="pending"),
+                         8: dict(source="searxng", host="cse.google.com", port=443, status="approved"),
+                         9: dict(source="voice", host="tracker.example", port=443, status="blocked")}
+        self.active = set()  # request ids with an unexpired rule
         self.sql: list[tuple[str, tuple]] = []
+
+    @property
+    def pending(self):
+        return {k for k, r in self.requests.items() if r["status"] == "pending"}
 
     @contextlib.asynccontextmanager
     async def transaction(self):
@@ -43,10 +50,14 @@ class Conn:
         s = " ".join(sql.split())
         self.sql.append((s, params))
         if s.startswith("SELECT source, host, port FROM egress_request"):
-            r = self.pending.get(params[0])
-            return Cur([r] if r else [])
+            r = self.requests.get(params[0])
+            ok = (r and r["status"] in ("pending", "approved", "denied")
+                  and "NOT EXISTS" in s and params[0] not in self.active)
+            return Cur([r] if ok else [])
+        if s.startswith("INSERT INTO egress_rule"):
+            self.active.add(params[6])
         if s.startswith("UPDATE egress_request SET status"):
-            self.pending.pop(params[2], None)
+            self.requests[params[2]]["status"] = params[0]
         if s.startswith("UPDATE egress_rule SET expires_at"):
             return Cur([{"id": params[0]}] if params[0] == 3 else [])
         if s.startswith("SELECT"):
@@ -94,6 +105,31 @@ def test_decide_once_creates_expiring_rule():
     r = c.post("/api/egress/7/decide", json={"action": "deny"},
                headers={"X-Dashboard-Token": "s3cret-token-value"})
     assert r.status_code == 409
+
+
+def test_expired_decision_can_be_redecided_but_not_while_rule_active():
+    c, conn = _client()
+    h = {"X-Dashboard-Token": "s3cret-token-value"}
+    r = c.post("/api/egress/8/decide", json={"action": "always"}, headers=h)
+    assert r.status_code == 200
+    [ins] = [p for s, p in conn.sql if s.startswith("INSERT INTO egress_rule")]
+    assert ins[:5] == ("searxng", "cse.google.com", 443, "allow", None)
+    assert c.post("/api/egress/8/decide", json={"action": "deny"}, headers=h).status_code == 409
+
+
+def test_blocked_requests_cannot_be_decided():
+    c, conn = _client()
+    r = c.post("/api/egress/9/decide", json={"action": "always"},
+               headers={"X-Dashboard-Token": "s3cret-token-value"})
+    assert r.status_code == 409 and conn.requests[9]["status"] == "blocked"
+
+
+def test_auth_check_reports_token_validity():
+    c, _ = _client()
+    assert c.get("/api/egress/auth", headers={"X-Dashboard-Token": "s3cret-token-value"}).status_code == 200
+    assert c.get("/api/egress/auth", headers={"X-Dashboard-Token": "nope"}).status_code == 401
+    c, _ = _client(token="")
+    assert c.get("/api/egress/auth", headers={"X-Dashboard-Token": ""}).status_code == 403
 
 
 def test_decide_rejects_unknown_action():

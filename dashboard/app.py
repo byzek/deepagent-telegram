@@ -316,6 +316,12 @@ async def egress_history(
                          "limit": limit, "offset": offset})
 
 
+@app.get("/api/egress/auth")
+async def egress_auth(x_dashboard_token: str | None = Header(default=None)):
+    _require_token(x_dashboard_token)
+    return JSONResponse({"ok": True})
+
+
 class Decision(BaseModel):
     action: Literal["once", "always", "deny"]
 
@@ -328,11 +334,16 @@ async def egress_decide(request_id: int, body: Decision,
     expires = datetime.now(timezone.utc) + _ONCE if body.action == "once" else None
     async with _pool.connection() as conn:
         async with conn.transaction():
+            # Pending, or decided earlier whose rule has since expired/been revoked.
+            # 'blocked' is a hard policy deny that DB rules can't override.
             row = await (await conn.execute(
-                "SELECT source, host, port FROM egress_request WHERE id = %s AND status = 'pending'"
+                "SELECT source, host, port FROM egress_request q WHERE id = %s"
+                " AND status IN ('pending', 'approved', 'denied') AND NOT EXISTS ("
+                "  SELECT 1 FROM egress_rule r WHERE r.request_id = q.id"
+                "  AND (r.expires_at IS NULL OR r.expires_at > now()))"
                 " FOR UPDATE", (request_id,))).fetchone()
             if row is None:
-                raise HTTPException(409, "not pending (already decided?)")
+                raise HTTPException(409, "already decided and rule still active (revoke it first)")
             await conn.execute(
                 "INSERT INTO egress_rule (source, host, port, action, expires_at, created_by, request_id)"
                 " VALUES (%s, %s, %s, %s, %s, %s, %s)",
@@ -367,60 +378,129 @@ _HTML = """<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>deepagent dashboard</title>
 <style>
-  :root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--fg:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--acc2:#3fb950}
+  :root{--bg:#0a0e14;--panel:#121821;--panel2:#18202b;--line:#253041;--fg:#e6edf3;--mut:#8b98a9;
+    --acc:#6cb6ff;--acc2:#3fb950;--warn:#d29922;--bad:#f85149}
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif}
-  header{padding:16px 24px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:baseline}
-  header h1{font-size:16px;margin:0}
+  body{margin:0;background:radial-gradient(1200px 600px at 10% -10%,#132036 0,transparent 60%),var(--bg);
+    color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;min-height:100vh}
+  header{position:sticky;top:0;z-index:10;padding:14px 28px 0;background:rgba(10,14,20,.82);
+    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+  .bar{display:flex;gap:18px;align-items:baseline;flex-wrap:wrap}
+  header h1{font-size:17px;margin:0;letter-spacing:-.01em}
+  header h1 b{color:var(--acc)}
   header .mut{color:var(--mut);font-size:12px}
-  main{padding:24px;display:grid;gap:24px;grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
-  .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px}
-  .panel h2{margin:0 0 12px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
+  nav.tabs{display:flex;gap:4px;margin-top:10px}
+  nav.tabs a{color:var(--mut);text-decoration:none;padding:9px 14px;border-bottom:2px solid transparent;font-weight:600;font-size:13px}
+  nav.tabs a:hover{color:var(--fg)}
+  nav.tabs a.on{color:var(--fg);border-bottom-color:var(--acc)}
+  .badge{display:inline-block;min-width:18px;padding:0 6px;margin-left:6px;border-radius:9px;background:var(--warn);
+    color:#111;font-size:11px;line-height:18px;text-align:center}
+  .badge:empty{display:none}
+  main{padding:24px 28px;display:grid;gap:20px;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));max-width:1500px;margin:0 auto}
+  main[hidden]{display:none}
+  .panel{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:12px;
+    padding:18px 20px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset,0 8px 24px rgba(0,0,0,.25)}
+  .panel h2{margin:0 0 14px;font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);font-weight:700}
+  .panel h2 .mut{text-transform:none;letter-spacing:0;font-weight:400}
+  .hint{color:var(--mut);font-size:12px;margin:-8px 0 12px}
   table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-  th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}
+  th,td{text-align:right;padding:8px 10px;border-bottom:1px solid var(--line)}
   th:first-child,td:first-child{text-align:left}
-  th{color:var(--mut);font-weight:600;font-size:12px}
-  .kpis{display:flex;gap:20px;flex-wrap:wrap}
+  th{color:var(--mut);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+  tbody tr:hover td,table tr:hover td{background:rgba(108,182,255,.04)}
+  table.eg td{vertical-align:top}
+  td.l,th.l{text-align:left}
+  td.why{text-align:left;max-width:560px;color:#c9d4e0}
+  .kpis{display:flex;gap:28px;flex-wrap:wrap}
   .kpi{min-width:120px}
-  .kpi .v{font-size:22px;font-weight:700}
+  .kpi .v{font-size:24px;font-weight:700;letter-spacing:-.02em}
   .kpi .l{color:var(--mut);font-size:12px}
   .full{grid-column:1/-1}
-  .hero{background:linear-gradient(135deg,#12261a,#161b22);border-color:#238636}
-  .hero .save{font-size:44px;font-weight:800;color:var(--acc2);line-height:1.1}
+  .hero{background:linear-gradient(135deg,#0f2a1a,#121821 70%);border-color:#2a6b3a}
+  .hero .save{font-size:46px;font-weight:800;color:var(--acc2);line-height:1.1;letter-spacing:-.02em}
   svg{width:100%;height:80px;display:block}
   #usage{height:140px}
-  .lg{display:flex;gap:16px;font-size:12px;color:var(--mut);margin-top:6px}
+  .lg{display:flex;gap:16px;font-size:12px;color:var(--mut);margin-top:6px;flex-wrap:wrap;align-items:center}
+  .lg a{color:var(--acc)}
   .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:middle}
-  code{color:var(--acc)}
+  code{color:var(--acc);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+  .pill{display:inline-block;padding:1px 9px;border-radius:999px;font-size:11.5px;font-weight:600;border:1px solid}
+  .pill.approved,.pill.allow,.pill.up{color:var(--acc2);border-color:#2a6b3a;background:rgba(63,185,80,.1)}
+  .pill.denied,.pill.deny,.pill.blocked,.pill.down{color:var(--bad);border-color:#7a2d2a;background:rgba(248,81,73,.1)}
+  .pill.pending{color:var(--warn);border-color:#6b5420;background:rgba(210,153,34,.1)}
+  .pill.yaml{color:var(--mut);border-color:var(--line)}
+  button,.btn{font:inherit;font-size:12px;font-weight:600;padding:5px 11px;border-radius:7px;cursor:pointer;
+    border:1px solid var(--line);background:#1d2633;color:var(--fg);white-space:nowrap}
+  button:hover{border-color:#3a4a60;background:#232e3d}
+  button.ok{background:#1b4527;border-color:#2a6b3a;color:#aff5b4}
+  button.ok:hover{background:#215531}
+  button.bad{background:#4a1f1d;border-color:#7a2d2a;color:#ffc1bc}
+  button.bad:hover{background:#5a2522}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  .acts{display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap}
+  input,select{font:inherit;font-size:13px;background:#0d131b;color:var(--fg);border:1px solid var(--line);
+    border-radius:7px;padding:6px 10px}
+  input:focus,select:focus{outline:none;border-color:var(--acc)}
+  .lock{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .msg{font-size:12px}
+  .msg.err{color:var(--bad)}
+  .empty{color:var(--mut);text-align:center!important;padding:22px!important}
+  .alert{color:#ffc1bc;background:rgba(248,81,73,.08);border:1px solid #7a2d2a;border-radius:8px;padding:8px 12px;margin-top:8px;font-size:12px}
+  .pager{margin-left:auto;display:flex;gap:10px;align-items:center}
 </style></head>
 <body>
 <header>
-  <h1>deepagent dashboard</h1>
-  <span class="mut">memory backend: <code id="backend">…</code></span>
-  <span class="mut">updated <span id="updated">…</span></span>
-</header>
-<main>
-  <div class="panel full" id="egress">
-    <h2>Egress approvals <span class="mut" id="eg_health"></span></h2>
-    <div class="lg">token: <input id="eg_token" type="password" size="24" placeholder="DASHBOARD_TOKEN">
-      <span id="eg_msg"></span></div>
-    <table id="eg_pending" style="margin-top:10px"></table>
-    <h2 style="margin-top:16px">Active rules (approvals from here or Telegram, plus egress/rules/policy.yaml)</h2>
-    <table id="eg_rules"></table>
-    <div id="eg_alerts" class="lg"></div>
+  <div class="bar">
+    <h1><b>deep</b>agent</h1>
+    <span class="mut">memory backend: <code id="backend">…</code></span>
+    <span class="mut">updated <span id="updated">…</span></span>
+    <span class="mut" id="eg_health"></span>
   </div>
+  <nav class="tabs">
+    <a href="#overview" data-tab="overview">Overview</a>
+    <a href="#egress" data-tab="egress">Egress<span class="badge" id="eg_badge"></span></a>
+    <a href="#network" data-tab="network">Network</a>
+    <a href="#catalog" data-tab="catalog">Tools &amp; skills</a>
+  </nav>
+</header>
+
+<main data-tab="egress" hidden>
+  <div class="panel full">
+    <h2>Approvals</h2>
+    <div class="lock" id="eg_lock"></div>
+  </div>
+
+  <div class="panel full">
+    <h2>Waiting for a decision</h2>
+    <p class="hint">Blocked connections the agent or a service tried. They also go to Telegram; decide in either place.</p>
+    <table id="eg_pending" class="eg"></table>
+  </div>
+
+  <div class="panel">
+    <h2>Approved here or in Telegram</h2>
+    <p class="hint">Revoke to cut access immediately.</p>
+    <table id="eg_rules"></table>
+  </div>
+  <div class="panel">
+    <h2>Standing policy <span class="mut">egress/rules/policy.yaml</span></h2>
+    <p class="hint">Edit the file to change these; the enforcer reloads it.</p>
+    <table id="eg_policy"></table>
+  </div>
+  <div class="full" id="eg_alerts"></div>
 
   <div class="panel full" id="eg_history">
-    <h2>Egress history: every request, justification and decision</h2>
-    <div class="lg">
+    <h2>History <span class="mut">every request, justification and decision</span></h2>
+    <div class="lg" style="margin:0 0 10px">
       <select id="eh_status"><option value="">any status</option><option>approved</option><option>denied</option><option>pending</option><option>blocked</option></select>
       <select id="eh_source"><option value="">any source</option><option>sandbox</option><option>agent</option><option>searxng</option><option>voice</option></select>
-      <input id="eh_q" size="28" placeholder="search host, justification, message">
-      <a href="#" id="eh_prev">‹ newer</a> <span id="eh_page"></span> <a href="#" id="eh_next">older ›</a>
+      <input id="eh_q" size="32" placeholder="search host, justification, message">
+      <span class="pager"><button id="eh_prev">‹ newer</button> <span id="eh_page"></span> <button id="eh_next">older ›</button></span>
     </div>
-    <table id="eh_table" style="margin-top:10px"></table>
+    <table id="eh_table" class="eg"></table>
   </div>
+</main>
 
+<main data-tab="overview" hidden>
   <div class="panel full hero">
     <h2>Estimated savings vs cloud</h2>
     <div class="save"><span id="savings">$0.00</span></div>
@@ -443,6 +523,12 @@ _HTML = """<!doctype html>
     </div>
   </div>
 
+  <div class="panel"><h2>Per user</h2><table id="per_user"></table></div>
+  <div class="panel"><h2>Per memory backend</h2><table id="per_backend"></table></div>
+  <div class="panel"><h2>Per model</h2><table id="per_model"></table></div>
+</main>
+
+<main data-tab="network" hidden>
   <div class="panel full">
     <h2>Agent-container network (whole container — not per user; see README)</h2>
     <div class="kpis" id="netkpis"></div>
@@ -469,11 +555,9 @@ _HTML = """<!doctype html>
     </div>
     <table id="conntable" style="margin-top:10px"></table>
   </div>
+</main>
 
-  <div class="panel"><h2>Per user</h2><table id="per_user"></table></div>
-  <div class="panel"><h2>Per memory backend</h2><table id="per_backend"></table></div>
-  <div class="panel"><h2>Per model</h2><table id="per_model"></table></div>
-
+<main data-tab="catalog" hidden>
   <div class="panel"><h2>Baked-in tools</h2><table id="tools_baked"></table></div>
   <div class="panel"><h2>Developed tools (sandbox code)</h2><table id="tools_dev"></table></div>
   <div class="panel full"><h2>Skills <span class="mut" id="cat_ts"></span></h2>
@@ -651,20 +735,49 @@ document.getElementById('connctl').onclick=e=>{const a=e.target.closest('a');if(
   if(a.dataset.h)connH=+a.dataset.h; if(a.dataset.k)connK=a.dataset.k; refreshConns();};
 refreshConns(); setInterval(refreshConns, 5000);
 
-const tok=document.getElementById('eg_token');
-tok.value=localStorage.getItem('dashboard_token')||'';
-tok.onchange=()=>localStorage.setItem('dashboard_token',tok.value);
-async function egPost(url,body){
-  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Token':tok.value},body:JSON.stringify(body||{})});
-  const d=await r.json().catch(()=>({}));
-  document.getElementById('eg_msg').textContent=r.ok?'':'✗ '+(d.detail||r.status);
-  refreshEgress();
+let tok=localStorage.getItem('dashboard_token')||'', unlocked=false, canDecide=null, lockMsg='';
+const H=()=>({'Content-Type':'application/json','X-Dashboard-Token':tok});
+function renderLock(){
+  const el=document.getElementById('eg_lock');
+  if(canDecide===false){el.innerHTML='<span class="pill denied">read-only</span><span class="mut">DASHBOARD_TOKEN is not set on the server, so approvals only work from Telegram.</span>';return;}
+  el.innerHTML=unlocked
+    ?'<span class="pill approved">unlocked</span><span class="mut">You can approve, deny and revoke from this browser.</span><button id="eg_lockbtn">Lock</button>'
+    :'<span class="pill pending">locked</span><input id="eg_token" type="password" size="30" placeholder="DASHBOARD_TOKEN from .env" autocomplete="current-password">'
+     +'<button class="ok" id="eg_unlock">Unlock</button><span class="msg err">'+esc(lockMsg)+'</span>'
+     +'<span class="mut">Find it with <code>grep DASHBOARD_TOKEN .env</code> on the server.</span>';
+  if(unlocked){document.getElementById('eg_lockbtn').onclick=()=>{tok='';localStorage.removeItem('dashboard_token');setUnlocked(false,'');};return;}
+  const inp=document.getElementById('eg_token'), go=()=>tryUnlock(inp.value.trim());
+  document.getElementById('eg_unlock').onclick=go; inp.onkeydown=e=>{if(e.key==='Enter')go();};
 }
+function setUnlocked(v,msg){unlocked=v;lockMsg=msg||'';renderLock();refreshEgress();refreshHistory();}
+async function tryUnlock(t){
+  if(!t){setUnlocked(false,'');return;}
+  const r=await fetch('/api/egress/auth',{headers:{'X-Dashboard-Token':t}});
+  if(r.ok){tok=t;localStorage.setItem('dashboard_token',t);setUnlocked(true);}
+  else{localStorage.removeItem('dashboard_token');setUnlocked(false,r.status===401?'Wrong token.':'Approvals are disabled on the server.');}
+}
+async function egPost(url,body){
+  const r=await fetch(url,{method:'POST',headers:H(),body:JSON.stringify(body||{})});
+  const d=await r.json().catch(()=>({}));
+  if(r.status===401){setUnlocked(false,'Token rejected; unlock again.');return;}
+  if(!r.ok)alert(d.detail||('HTTP '+r.status));
+  refreshEgress(); refreshHistory();
+}
+const DECIDE=[['once','Allow 15 min',''],['always','Allow always','ok'],['deny','Deny','bad']];
+function decideBtns(id){
+  return '<div class="acts">'+DECIDE.map(([a,l,c])=>`<button class="${c}" data-decide="${id}" data-a="${a}" ${unlocked?'':'disabled title="Unlock above first"'}>${l}</button>`).join('')+'</div>';
+}
+function wire(el){
+  el.querySelectorAll('[data-decide]').forEach(b=>b.onclick=()=>egPost(`/api/egress/${b.dataset.decide}/decide`,{action:b.dataset.a}));
+  el.querySelectorAll('[data-revoke]').forEach(b=>b.onclick=()=>{if(confirm('Revoke this rule now?'))egPost(`/api/egress/rules/${b.dataset.revoke}/revoke`);});
+}
+const dest=r=>`<code>${esc(r.source)}</code> <span class="mut">→</span> ${esc(r.host)}<span class="mut">:${r.port??(r.ports&&r.ports.length?r.ports.join(','):'any')}</span>`;
+const pill=s=>`<span class="pill ${esc(s)}">${esc(s)}</span>`;
 function egProv(r){
   const p=r.provenance||{}, out=[];
-  if(p.untrusted)out.push('<b style="color:#f85149">⚠ untrusted content entered this turn</b>');
+  if(p.untrusted)out.push('<b style="color:var(--bad)">untrusted content entered this turn</b>');
   out.push(r.justification?esc(r.justification)
-    :r.model_justification?'<span class="mut">model\\'s explanation (no conversation asked for this):</span> '+esc(r.model_justification)
+    :r.model_justification?'<span class="mut">model&rsquo;s explanation (no conversation asked for this):</span> '+esc(r.model_justification)
     :'<span class="mut">no justification yet</span>');
   if(r.context)out.push('<span class="mut">context:</span> '+esc(r.context));
   if(p.user_message)out.push('<span class="mut">user:</span> '+esc(p.user_message));
@@ -674,36 +787,36 @@ function egProv(r){
 async function refreshEgress(){
   try{
     const d=await (await fetch('/api/egress')).json();
-    document.getElementById('eg_health').textContent=d.health.map(h=>`${h.component}: ${h.age<120?'up':'DOWN '+Math.round(h.age)+'s'}`).join(' · ')||'enforcer: no heartbeat';
-    tok.disabled=!d.can_decide; if(!d.can_decide)tok.placeholder='set DASHBOARD_TOKEN to approve here';
+    if(canDecide!==d.can_decide){canDecide=d.can_decide;renderLock();}
+    document.getElementById('eg_health').innerHTML=d.health.map(h=>`${esc(h.component)} ${h.age<120?pill('up'):pill('down')}`).join(' ')||'enforcer '+pill('down');
+    document.getElementById('eg_badge').textContent=d.pending.length||'';
     const pend=document.getElementById('eg_pending');
-    pend.innerHTML='<tr><th>#</th><th>source → destination</th><th style="text-align:left">why</th><th>tries</th><th>last</th><th></th></tr>'
-      +(d.pending.map(r=>`<tr><td>${r.id}</td><td style="text-align:left"><code>${esc(r.source)}</code> → ${esc(r.host)}:${r.port}</td>`
-        +`<td style="text-align:left">${egProv(r)}</td><td>${r.attempts}</td><td>${ago(r.last_attempt)}</td><td>`
-        +(d.can_decide?['once','always','deny'].map(a=>`<button data-id="${r.id}" data-a="${a}">${a==='once'?'15 min':a}</button>`).join(' '):'')
-        +'</td></tr>').join('')||'<tr><td colspan="6" class="mut">nothing waiting</td></tr>');
-    pend.querySelectorAll('button').forEach(b=>b.onclick=()=>egPost(`/api/egress/${b.dataset.id}/decide`,{action:b.dataset.a}));
+    pend.innerHTML='<tr><th>#</th><th class="l">connection</th><th class="l">why</th><th>tries</th><th>last</th><th></th></tr>'
+      +(d.pending.map(r=>`<tr><td>${r.id}</td><td class="l">${dest(r)}</td><td class="why">${egProv(r)}</td>`
+        +`<td>${r.attempts}</td><td>${ago(r.last_attempt)}</td><td>${decideBtns(r.id)}</td></tr>`).join('')
+      ||'<tr><td colspan="6" class="empty">Nothing waiting. New requests show up here and in Telegram.</td></tr>');
+    wire(pend);
     const rules=document.getElementById('eg_rules');
-    rules.innerHTML='<tr><th>#</th><th>source → destination</th><th>action</th><th>expires</th><th>by</th><th></th></tr>'
-      +(d.rules.map(r=>`<tr><td>${r.id}</td><td style="text-align:left"><code>${esc(r.source)}</code> → ${esc(r.host)}:${r.port}</td>`
-        +`<td>${r.action}</td><td>${r.expires_at?new Date(r.expires_at).toLocaleTimeString():'never'}</td><td>${esc(r.created_by)}</td>`
-        +`<td>${d.can_decide?`<button data-id="${r.id}">revoke</button>`:''}</td></tr>`).join('')
-      +d.policy_rules.map(r=>`<tr><td class="mut">yaml</td><td style="text-align:left"><code>${esc(r.source)}</code> → ${esc(r.host)}:${r.ports.length?r.ports.join(','):'any'}${r.allow_private?' <span class="mut">(private ok)</span>':''}</td>`
-        +`<td>${esc(r.action)}</td><td>never</td><td>policy.yaml</td><td class="mut">edit file</td></tr>`).join('')
-      ||'<tr><td colspan="6" class="mut">none</td></tr>');
-    rules.querySelectorAll('button').forEach(b=>b.onclick=()=>egPost(`/api/egress/rules/${b.dataset.id}/revoke`));
-    document.getElementById('eg_alerts').innerHTML=d.alerts.map(a=>`⚠ ${esc(a.component)} ${esc(a.kind)}: ${esc(a.detail)} (${ago(a.ts)} ago)`).join('<br>');
+    rules.innerHTML='<tr><th class="l">connection</th><th>rule</th><th>expires</th><th>by</th><th></th></tr>'
+      +(d.rules.map(r=>`<tr><td>${dest(r)}</td><td>${pill(r.action)}</td>`
+        +`<td>${r.expires_at?new Date(r.expires_at).toLocaleTimeString():'never'}</td><td class="mut">${esc(r.created_by)}</td>`
+        +`<td><button class="bad" data-revoke="${r.id}" ${unlocked?'':'disabled title="Unlock above first"'}>Revoke</button></td></tr>`).join('')
+      ||'<tr><td colspan="5" class="empty">None active. 15-minute approvals drop off when they expire; renew them from History.</td></tr>');
+    wire(rules);
+    document.getElementById('eg_policy').innerHTML='<tr><th class="l">connection</th><th>rule</th></tr>'
+      +(d.policy_rules.map(r=>`<tr><td>${dest(r)}${r.allow_private?' <span class="mut">(private ok)</span>':''}</td><td>${pill(r.action)}</td></tr>`).join('')
+      ||'<tr><td colspan="2" class="empty">No rules in policy.yaml.</td></tr>');
+    document.getElementById('eg_alerts').innerHTML=d.alerts.map(a=>`<div class="alert">${esc(a.component)} ${esc(a.kind)}: ${esc(a.detail)} <span class="mut">(${ago(a.ts)} ago)</span></div>`).join('');
   }catch(e){console.error(e);}
 }
-refreshEgress(); setInterval(refreshEgress, 3000);
 
 const EH_LIMIT=50; let ehOffset=0;
-const ehColor={approved:'#3fb950',denied:'#f85149',blocked:'#f85149',pending:'#d29922'};
 function ehDecision(r){
-  if(r.status==='blocked')return '<span class="mut">blocked by policy</span>';
-  if(r.status==='pending')return '<span class="mut">waiting</span>';
-  let s=esc(r.decided_by||'')+(r.decided_at?' · '+new Date(r.decided_at).toLocaleString():'');
-  if(r.rule_action)s+='<br><span class="mut">rule: '+esc(r.rule_action)+(r.rule_expires_at?' until '+new Date(r.rule_expires_at).toLocaleString():' (always)')+(r.rule_active?'':' · no longer active')+'</span>';
+  if(r.status==='blocked')return '<span class="mut">hard deny list; edit policy to change</span>';
+  if(r.status==='pending')return decideBtns(r.id);
+  let s='<span class="mut">'+esc(r.decided_by||'')+(r.decided_at?' · '+new Date(r.decided_at).toLocaleString():'')+'</span>';
+  if(r.rule_action)s+='<br>'+pill(r.rule_action)+' '+(r.rule_expires_at?'until '+new Date(r.rule_expires_at).toLocaleString():'always')+(r.rule_active?'':' <span class="mut">(expired)</span>');
+  if(!r.rule_active)s+='<div style="margin-top:6px">'+decideBtns(r.id)+'</div>';
   return s;
 }
 async function refreshHistory(){
@@ -712,18 +825,29 @@ async function refreshHistory(){
     for(const [k,id] of [['status','eh_status'],['source','eh_source'],['q','eh_q']]){const v=document.getElementById(id).value.trim();if(v)p.set(k,v);}
     const d=await (await fetch('/api/egress/history?'+p)).json();
     document.getElementById('eh_page').textContent=d.total?`${d.offset+1}–${d.offset+d.rows.length} of ${d.total}`:'none';
-    document.getElementById('eh_table').innerHTML='<tr><th>#</th><th>last attempt</th><th>source → destination</th><th>status</th><th style="text-align:left">justification &amp; context</th><th style="text-align:left">decision</th><th>tries</th></tr>'
-      +d.rows.map(r=>`<tr><td>${r.id}</td><td>${new Date(r.last_attempt).toLocaleString()}</td>`
-        +`<td style="text-align:left"><code>${esc(r.source)}</code> → ${esc(r.host)}:${r.port}</td>`
-        +`<td style="color:${ehColor[r.status]||'inherit'}">${esc(r.status)}</td>`
-        +`<td style="text-align:left">${egProv(r)}</td><td style="text-align:left">${ehDecision(r)}</td><td>${r.attempts}</td></tr>`).join('');
+    const t=document.getElementById('eh_table');
+    t.innerHTML='<tr><th>#</th><th>last attempt</th><th class="l">connection</th><th>status</th><th class="l">justification &amp; context</th><th class="l">decision</th><th>tries</th></tr>'
+      +(d.rows.map(r=>`<tr><td>${r.id}</td><td class="mut">${new Date(r.last_attempt).toLocaleString()}</td>`
+        +`<td class="l">${dest(r)}</td><td>${pill(r.status)}</td>`
+        +`<td class="why">${egProv(r)}</td><td class="l">${ehDecision(r)}</td><td>${r.attempts}</td></tr>`).join('')
+      ||'<tr><td colspan="7" class="empty">No matching requests.</td></tr>');
+    wire(t);
   }catch(e){console.error(e);}
 }
-document.getElementById('eh_prev').onclick=e=>{e.preventDefault();ehOffset=Math.max(0,ehOffset-EH_LIMIT);refreshHistory();};
-document.getElementById('eh_next').onclick=e=>{e.preventDefault();ehOffset+=EH_LIMIT;refreshHistory();};
+document.getElementById('eh_prev').onclick=()=>{ehOffset=Math.max(0,ehOffset-EH_LIMIT);refreshHistory();};
+document.getElementById('eh_next').onclick=()=>{ehOffset+=EH_LIMIT;refreshHistory();};
 for(const id of ['eh_status','eh_source'])document.getElementById(id).onchange=()=>{ehOffset=0;refreshHistory();};
 let ehT; document.getElementById('eh_q').oninput=()=>{clearTimeout(ehT);ehT=setTimeout(()=>{ehOffset=0;refreshHistory();},300);};
-refreshHistory(); setInterval(refreshHistory, 10000);
+
+function showTab(){
+  const want=location.hash.slice(1), tabs=[...document.querySelectorAll('nav.tabs a')].map(a=>a.dataset.tab);
+  const t=tabs.includes(want)?want:'overview';
+  document.querySelectorAll('main[data-tab]').forEach(m=>m.hidden=m.dataset.tab!==t);
+  document.querySelectorAll('nav.tabs a').forEach(a=>a.classList.toggle('on',a.dataset.tab===t));
+}
+window.addEventListener('hashchange',showTab); showTab();
+renderLock(); tryUnlock(tok);
+setInterval(refreshEgress, 3000); setInterval(refreshHistory, 10000);
 </script>
 </body></html>
 """
