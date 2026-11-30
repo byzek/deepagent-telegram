@@ -37,6 +37,9 @@ allow:
   - {source: searxng, host: search.brave.com, ports: [443]}
   - {source: searxng, host: "*.wikipedia.org", ports: [443]}
   - {source: searxng, host: query.wikidata.org, ports: [443]}
+  # Tracking-parameter rules for result URLs (searxng/seed_tracker_patterns.py).
+  - {source: searxng, host: rules1.clearurls.xyz, ports: [443]}
+  - {source: searxng, host: rules2.clearurls.xyz, ports: [443]}
 
   # --- sandbox (examples; approving from Telegram is usually better) --------
   # - {source: sandbox, host: pypi.org, ports: [443]}

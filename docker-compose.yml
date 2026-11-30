@@ -127,6 +127,13 @@ services:
     depends_on:
       valkey:
         condition: service_healthy
+      enforcer:
+        condition: service_started
+    # Seed the tracker-URL rules through the enforcer first (see the script).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - /usr/local/searxng/.venv/bin/python /etc/searxng/seed_tracker_patterns.py || true; exec /usr/local/searxng/entrypoint.sh
     environment:
       # Overrides server.secret_key in settings.yml.
       SEARXNG_SECRET: ${SEARXNG_SECRET}
