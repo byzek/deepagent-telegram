@@ -118,13 +118,14 @@ def test_handle_turn_records_the_users_message(monkeypatch):
     seen = {}
 
     async def ainvoke(state, config, context):
-        seen.update(egress.snapshot())
+        seen.update(egress.snapshot(), origin=egress.origin())
         return {"messages": [SimpleNamespace(content="done")]}
 
     ctx = SimpleNamespace(agent=SimpleNamespace(ainvoke=ainvoke), pool=None, memory_backend="x")
     asyncio.run(dispatch.handle_turn(ctx, "telegram", 1, 2, "install requests"))
     assert seen["user_message"] == "install requests"
-    assert egress.snapshot() == {}
+    assert seen["origin"] == dict(platform="telegram", user_id="1", chat_id="2", thread="t1")
+    assert egress.snapshot() == {} and egress.origin() is None
 
 
 def test_settings_egress_defaults(monkeypatch):

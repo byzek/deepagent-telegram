@@ -87,7 +87,8 @@ async def handle_turn(
     attached: list[Attachment] = []
     token = outbox.set(generated)
     ftoken = files.outbox.set(attached)
-    etoken = egress.begin_turn(question if triggered else text)
+    etoken = egress.begin_turn(question if triggered else text, origin=dict(
+        platform=platform, user_id=str(raw_user_id), chat_id=str(chat_id), thread=tid))
     try:
         result = await asyncio.wait_for(
             ctx.agent.ainvoke(

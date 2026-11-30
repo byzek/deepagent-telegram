@@ -12,7 +12,8 @@ from app.catalog import catalog_sampler
 from app.core import build_app_context, seed_user_ids
 from langchain_openai import ChatOpenAI
 
-from app.egress import Notifier, explain_request
+from app.egress import Notifier, explain_request, resume_loop
+from app.messaging.dispatch import Reply, handle_turn
 from app.skills_install import _default_run_cmd
 from app.metrics import network_sampler
 from app.netconns import connection_sampler
@@ -89,7 +90,21 @@ async def amain() -> None:
         for module, handle in started
     }
     sched = asyncio.create_task(scheduler_loop(ctx, senders))
-    background = [sched]
+
+    async def resume(origin: dict, prompt: str) -> None:
+        platform, user_id, chat_id = origin["platform"], origin["user_id"], origin["chat_id"]
+        send = senders.get(platform)
+        if send is None or int(user_id) not in settings.allowed_user_ids(platform):
+            log.warning("dropping egress resume: %s:%s no longer enabled", platform, user_id)
+            return
+        try:
+            reply = await handle_turn(ctx, platform, user_id, chat_id, prompt, thread=origin["thread"])
+        except Exception as exc:  # noqa: BLE001
+            log.exception("egress resume turn failed")
+            reply = Reply(f"Network access was approved, but resuming the task failed: {exc}")
+        await send(chat_id, reply)
+
+    background = [sched, asyncio.create_task(resume_loop(ctx.pool, resume))]
     tg = next((h for m, h in started if m.PLATFORM == "telegram"), None)
     if tg is not None and settings.egress_approver_ids:
         from app.messaging import telegram_adapter

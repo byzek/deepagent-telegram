@@ -24,7 +24,8 @@ def build_egress_tools(pool) -> list:
 
         Waits up to 2 minutes. APPROVED: retry now. DENIED: don't retry or work
         around it; tell the user. PENDING: tell the user it needs approval in
-        Telegram or the dashboard and carry on without it."""
+        Telegram or the dashboard and carry on without it; if it's approved
+        later you get a new turn in this conversation to retry."""
         if request_id is None and source not in _PROACTIVE_SOURCES:
             return f"REJECTED: source must be one of {', '.join(_PROACTIVE_SOURCES)}"
         return await egress.request_access(pool, justification, request_id,

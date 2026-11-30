@@ -126,6 +126,17 @@ class FakeConn:
             return Cur([])
         if s.startswith("SELECT component, boot_id"):
             return Cur(self.beats)
+        if s.startswith("UPDATE egress_request SET resume ="):
+            origin, rid = params
+            r[rid]["resume"] = json.loads(origin)
+            return Cur([])
+        if s.startswith("UPDATE egress_request SET resumed_at = now()"):
+            rows = [x for x in r.values() if x["status"] == "approved" and x.get("resume")
+                    and not x.get("resumed_at")]
+            for x in rows:
+                x["resumed_at"] = T0
+            return Cur([(x["id"], x["source"], x["host"], x["port"], x["decided_by"], x["resume"],
+                         x["provenance"]) for x in rows])
         raise AssertionError(s)
 
 
@@ -237,6 +248,76 @@ def test_request_access_pending_then_proactive_and_denied():
                                             request_id=blocked, wait_seconds=5))
     assert out.startswith("DENIED")
     assert asyncio.run(egress.request_access(pool, "short", request_id=rid)).startswith("REJECTED")
+
+
+ORIGIN = dict(platform="telegram", user_id="1", chat_id="2", thread="t1")
+
+
+def test_pending_request_remembers_where_to_resume():
+    pool = FakePool()
+    rid = pool.conn.add("sandbox", "pypi.org")
+    tok = egress.begin_turn("install requests", origin=ORIGIN)
+    try:
+        assert "origin" not in egress.snapshot(), "provenance shown to approvers stays unchanged"
+        out = asyncio.run(egress.request_access(pool, "Install the requests package for the user",
+                                                request_id=rid, wait_seconds=0.03, poll=0.01))
+    finally:
+        egress.end_turn(tok)
+    assert out.startswith("PENDING") and "automatically" in out
+    assert pool.conn.reqs[rid]["resume"] == ORIGIN
+
+    other = pool.conn.add("sandbox", "files.pythonhosted.org")
+    asyncio.run(egress.request_access(pool, "Install the requests package for the user",
+                                      request_id=other, wait_seconds=0.03, poll=0.01))
+    assert not pool.conn.reqs[other].get("resume"), "no turn, nowhere to resume"
+
+
+def test_resume_once_runs_one_turn_per_thread_after_approval():
+    pool = FakePool()
+    a = pool.conn.add("sandbox", "pypi.org")
+    pool.conn.reqs[a]["provenance"] = {"user_message": "install requests"}
+    b = pool.conn.add("sandbox", "files.pythonhosted.org")
+    c = pool.conn.add("sandbox", "evil.example")
+    elsewhere = dict(ORIGIN, thread="t2")
+    for rid, origin in ((a, ORIGIN), (b, ORIGIN), (c, elsewhere)):
+        pool.conn.reqs[rid]["resume"] = origin
+    runs = []
+
+    async def run(origin, prompt):
+        runs.append((origin, prompt))
+
+    asyncio.run(egress.resume_once(pool, run))
+    assert runs == [], "nothing approved yet"
+
+    asyncio.run(egress.decide(pool, a, "once", "telegram:1"))
+    asyncio.run(egress.decide(pool, b, "always", "dashboard"))
+    asyncio.run(egress.decide(pool, c, "deny", "dashboard"))
+    asyncio.run(egress.resume_once(pool, run))
+    [(origin, prompt)] = runs
+    assert origin == ORIGIN
+    assert "pypi.org:443 (request #1" in prompt and "files.pythonhosted.org:443" in prompt
+    assert "evil.example" not in prompt
+    assert "install requests" in prompt and "not typed by the user" in prompt
+
+    asyncio.run(egress.resume_once(pool, run))
+    assert len(runs) == 1, "each approval resumes once"
+
+
+def test_resume_once_survives_a_failing_turn():
+    pool = FakePool()
+    for host in ("a.com", "b.com"):
+        rid = pool.conn.add("sandbox", host)
+        pool.conn.reqs[rid]["resume"] = dict(ORIGIN, thread=host)
+        asyncio.run(egress.decide(pool, rid, "once", "telegram:1"))
+    runs = []
+
+    async def run(origin, prompt):
+        runs.append(origin["thread"])
+        if origin["thread"] == "a.com":
+            raise RuntimeError("boom")
+
+    asyncio.run(egress.resume_once(pool, run))
+    assert sorted(runs) == ["a.com", "b.com"]
 
 
 def test_decide_creates_rules():

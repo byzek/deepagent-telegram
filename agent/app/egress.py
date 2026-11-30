@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS egress_request (
     notified_at   TIMESTAMPTZ
 );
 ALTER TABLE egress_request ADD COLUMN IF NOT EXISTS model_justification TEXT;
+ALTER TABLE egress_request ADD COLUMN IF NOT EXISTS resume JSONB;
+ALTER TABLE egress_request ADD COLUMN IF NOT EXISTS resumed_at TIMESTAMPTZ;
 CREATE UNIQUE INDEX IF NOT EXISTS egress_request_open_idx
     ON egress_request (source, host, port) WHERE status IN ('pending', 'blocked');
 CREATE INDEX IF NOT EXISTS egress_request_last_idx ON egress_request (last_attempt);
@@ -125,8 +127,10 @@ _turn: ContextVar[dict | None] = ContextVar("egress_turn", default=None)
 _UNTRUSTED = re.compile(r"\b(curl|wget|pip3?|git|npm|uv|apt)\b|https?://", re.I)
 
 
-def begin_turn(user_message: str):
-    return _turn.set({"user_message": (user_message or "")[:500], "trigger": None, "untrusted": False})
+def begin_turn(user_message: str, origin: dict | None = None):
+    """`origin` (platform, user_id, chat_id, thread) is where a late approval resumes."""
+    return _turn.set({"user_message": (user_message or "")[:500], "trigger": None, "untrusted": False,
+                      "origin": origin})
 
 
 def end_turn(token) -> None:
@@ -144,7 +148,12 @@ def mark(trigger: str | None = None, untrusted: bool = False) -> None:
 
 def snapshot() -> dict:
     t = _turn.get()
-    return dict(t) if t else {}
+    return {k: v for k, v in t.items() if k != "origin"} if t else {}
+
+
+def origin() -> dict | None:
+    t = _turn.get()
+    return t["origin"] if t else None
 
 
 def command_is_untrusted(command: str) -> bool:
@@ -286,8 +295,16 @@ async def request_access(pool, justification: str, request_id: int | None = None
         if status == "denied":
             return f"DENIED: a human refused {dest}. Don't retry it or work around it; tell the user."
         if time.monotonic() >= deadline:
+            if (where := origin()) is None:
+                return (f"PENDING: request #{req['id']} for {dest} is waiting for a human. Tell the user "
+                        "it needs approval (Telegram or the dashboard) and continue without it.")
+            # No status check: an approval landing right now must still resume.
+            async with pool.connection() as conn:
+                await conn.execute("UPDATE egress_request SET resume = %s::jsonb WHERE id = %s",
+                                   (json.dumps(where), req["id"]))
             return (f"PENDING: request #{req['id']} for {dest} is waiting for a human. Tell the user "
-                    "it needs approval (Telegram or the dashboard) and continue without it.")
+                    "it needs approval (Telegram or the dashboard) and continue without it. If it's "
+                    "approved later you'll be woken automatically in this conversation to retry.")
         await asyncio.sleep(poll)
 
 
@@ -321,6 +338,53 @@ async def decide(pool, request_id: int, action: str, who: str) -> dict | None:
             )
     log.info("egress #%s %s:%s for %s -> %s by %s", request_id, host, port, source, action, who)
     return dict(id=request_id, source=source, host=host, port=port, status=status, action=action)
+
+
+# --- Resume after a late approval -------------------------------------------
+def resume_prompt(reqs: list[dict]) -> str:
+    dests = "; ".join(f"{r['source']} → {r['host']}:{r['port']} (request #{r['id']}, approved by "
+                      f"{r['decided_by']})" for r in reqs)
+    asked = next((r["provenance"]["user_message"] for r in reqs
+                  if (r["provenance"] or {}).get("user_message")), "")
+    return ("[egress] Network access you were waiting on has been approved: "
+            f"{dests}. This was triggered automatically, not typed by the user. Retry the step that "
+            "needed it and finish that task now; your reply is sent to the user."
+            + (f"\nThe user's message that started it: {asked}" if asked else ""))
+
+
+async def resume_once(pool, run) -> None:
+    """Claim approved requests an earlier turn gave up waiting on and call
+    `run(origin, prompt)` once per conversation. Claiming first means a failed
+    or crashed turn never resumes twice."""
+    async with pool.connection() as conn:
+        rows = await _fetch(conn,
+            "UPDATE egress_request SET resumed_at = now() WHERE status = 'approved'"
+            " AND resume IS NOT NULL AND resumed_at IS NULL"
+            " RETURNING id, source, host, port, decided_by, resume, provenance", ())
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        req = dict(zip(("id", "source", "host", "port", "decided_by", "resume", "provenance"), r))
+        for k in ("resume", "provenance"):
+            if isinstance(req[k], str):
+                req[k] = json.loads(req[k])
+        groups.setdefault(json.dumps(req["resume"], sort_keys=True), []).append(req)
+
+    async def one(reqs):
+        try:
+            await run(reqs[0]["resume"], resume_prompt(sorted(reqs, key=lambda r: r["id"])))
+        except Exception:  # noqa: BLE001 - one failed resume mustn't stop the others
+            log.exception("egress resume for #%s failed", ", #".join(str(r["id"]) for r in reqs))
+
+    await asyncio.gather(*(one(reqs) for reqs in groups.values()))
+
+
+async def resume_loop(pool, run, interval: float = 5) -> None:
+    while True:
+        try:
+            await resume_once(pool, run)
+        except Exception:  # noqa: BLE001 - a DB blip must not kill the loop
+            log.exception("egress resume poll failed")
+        await asyncio.sleep(interval)
 
 
 # --- Notifier -----------------------------------------------------------------
