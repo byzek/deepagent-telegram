@@ -10,7 +10,9 @@ import signal
 from app.config import settings
 from app.catalog import catalog_sampler
 from app.core import build_app_context, seed_user_ids
-from app.egress import Notifier
+from langchain_openai import ChatOpenAI
+
+from app.egress import Notifier, explain_request
 from app.skills_install import _default_run_cmd
 from app.metrics import network_sampler
 from app.netconns import connection_sampler
@@ -24,6 +26,20 @@ def _configure_logging() -> None:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("discord").setLevel(logging.WARNING)
+
+
+def _explainer() -> ChatOpenAI:
+    """Explains egress requests nobody justified; the decider model if set, it's cheaper."""
+    small = bool(settings.llm_decider_model)
+    return ChatOpenAI(
+        model=settings.llm_decider_model if small else settings.llm_model,
+        base_url=settings.llm_decider_base_url if small else settings.llm_base_url,
+        api_key=settings.llm_decider_api_key if small else settings.llm_api_key,
+        temperature=0,
+        max_tokens=400,
+        max_retries=0,
+        timeout=120,
+    )
 
 
 async def amain() -> None:
@@ -79,7 +95,8 @@ async def amain() -> None:
         from app.messaging import telegram_adapter
 
         notifier = Notifier(ctx.pool, functools.partial(telegram_adapter.notify_egress_request, tg),
-                            functools.partial(telegram_adapter.notify_egress_text, tg))
+                            functools.partial(telegram_adapter.notify_egress_text, tg),
+                            explain=functools.partial(explain_request, _explainer()))
         background.append(asyncio.create_task(notifier.loop()))
     else:
         log.warning("No Telegram egress approvers: approve egress requests in the dashboard.")

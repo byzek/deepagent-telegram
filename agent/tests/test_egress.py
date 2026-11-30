@@ -108,7 +108,11 @@ class FakeConn:
             rows = [x for x in r.values() if x["status"] == "pending" and x["notified_at"] is None
                     and (x["justification"] or x["first_attempt"] < cutoff)]
             return Cur([(x["id"], x["source"], x["host"], x["port"], x["attempts"], x["justification"],
-                         x["provenance"], x["context"]) for x in rows])
+                         x["provenance"], x["context"], x.get("model_justification")) for x in rows])
+        if s.startswith("UPDATE egress_request SET model_justification"):
+            text, rid = params
+            r[rid]["model_justification"] = text
+            return Cur([])
         if s.startswith("UPDATE egress_request SET notified_at"):
             for i in params[0]:
                 r[i]["notified_at"] = T0
@@ -306,6 +310,60 @@ def test_notify_once_sends_due_requests_alerts_and_digest():
     assert any("upload_cap" in t for t in texts)
     assert pool.conn.reqs[fresh]["notified_at"] is None, "inside the grace window"
     assert all(pool.conn.reqs[i]["notified_at"] for i in (justified, 3, 4, 5))
+
+
+def test_notifier_has_the_model_explain_unjustified_requests():
+    pool = FakePool()
+    justified = pool.conn.add("sandbox", "pypi.org")
+    pool.conn.reqs[justified]["justification"] = "Install requests for the user"
+    svc = pool.conn.add("searxng", "cse.google.com")
+    broken = pool.conn.add("voice", "huggingface.co")
+    sent, asked = [], []
+
+    async def explain(req):
+        asked.append(req["id"])
+        if req["id"] == broken:
+            raise RuntimeError("model down")
+        return "SearXNG's Google CSE engine queries cse.google.com to answer searches."
+
+    async def send_request(req):
+        sent.append(req)
+
+    async def send_text(t):
+        pass
+
+    n = egress.Notifier(pool, send_request, send_text, grace=90, explain=explain)
+    asyncio.run(n.once(now=T0 + timedelta(minutes=10)))
+    assert asked == [svc, broken], "only requests nobody justified"
+    by_id = {r["id"]: r for r in sent}
+    assert by_id[svc]["model_justification"].startswith("SearXNG's Google CSE")
+    assert pool.conn.reqs[svc]["model_justification"] == by_id[svc]["model_justification"]
+    assert by_id[broken]["model_justification"] is None and broken in by_id, "still sent"
+
+
+def test_format_request_labels_model_justification():
+    req = dict(id=6, source="searxng", host="cse.google.com", port=443, attempts=1,
+               justification=None, context=None, provenance=None,
+               model_justification="Google CSE engine.")
+    text = egress.format_request(req)
+    assert "Model's explanation (no conversation asked for this): Google CSE engine." in text
+    assert "No justification" not in text
+
+
+def test_explain_request_prompts_the_model_and_trims():
+    seen = {}
+
+    class LLM:
+        async def ainvoke(self, messages):
+            seen["prompt"] = "\n".join(m[1] for m in messages)
+            return type("M", (), {"content": "  It is the Google CSE engine.\n"})()
+
+    req = dict(id=6, source="searxng", host="cse.google.com", port=443, attempts=3,
+               context=None, provenance=None)
+    out = asyncio.run(egress.explain_request(LLM(), req))
+    assert out == "It is the Google CSE engine."
+    assert "searxng" in seen["prompt"] and "cse.google.com:443" in seen["prompt"]
+    assert "metasearch" in seen["prompt"], "the model is told what the service is"
 
 
 def test_voice_prompt_names_requests():

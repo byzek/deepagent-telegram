@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS egress_request (
     decided_at    TIMESTAMPTZ,
     notified_at   TIMESTAMPTZ
 );
+ALTER TABLE egress_request ADD COLUMN IF NOT EXISTS model_justification TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS egress_request_open_idx
     ON egress_request (source, host, port) WHERE status IN ('pending', 'blocked');
 CREATE INDEX IF NOT EXISTS egress_request_last_idx ON egress_request (last_attempt);
@@ -331,8 +332,12 @@ def format_request(req: dict) -> str:
                      "pages) before this request.")
     lines.append(f"Egress request #{req['id']}: {req['source']} → {req['host']}:{req['port']} "
                  f"({req['attempts']} attempt{'s' if req['attempts'] != 1 else ''})")
-    lines.append(f"Justification: {req['justification']}" if req.get("justification")
-                 else "No justification (service-originated, or the agent didn't explain).")
+    if req.get("justification"):
+        lines.append(f"Justification: {req['justification']}")
+    elif req.get("model_justification"):
+        lines.append(f"Model's explanation (no conversation asked for this): {req['model_justification']}")
+    else:
+        lines.append("No justification (service-originated, or the agent didn't explain).")
     if req.get("context"):
         lines.append(f"Context: {req['context']}")
     if prov.get("user_message"):
@@ -340,6 +345,33 @@ def format_request(req: dict) -> str:
     if prov.get("trigger"):
         lines.append(f"Triggered by: {prov['trigger']}")
     return "\n".join(lines)
+
+
+SERVICES = {
+    "searxng": "SearXNG, the private metasearch engine; it queries search engines' sites to answer "
+               "the agent's web_search calls",
+    "voice": "the speech service (Whisper speech-to-text, Piper text-to-speech); it may download "
+             "speech models",
+    "sandbox": "the sandbox where the agent runs shell commands and code",
+    "agent": "the chat bot itself (Telegram, LLM and cloud API calls)",
+}
+
+
+async def explain_request(llm, req: dict) -> str:
+    """The model's best explanation for a request no conversation justified
+    (e.g. a service contacting a host on its own)."""
+    system = ("You review outbound network requests for a self-hosted AI assistant whose network is "
+              "deny-by-default. In 1-3 plain sentences: what this host most likely is, why this "
+              "service contacted it, and whether the service needs it to work. Say so plainly if it "
+              "looks like telemetry, tracking or ads, or if you can't tell. No preamble.")
+    lines = [f"Service: {req['source']} ({SERVICES.get(req['source'], 'unknown service')})",
+             f"Destination: {req['host']}:{req['port']}",
+             f"Attempts: {req['attempts']}",
+             "No agent turn asked for this connection."]
+    if req.get("context"):
+        lines.append(f"Context: {req['context']}")
+    msg = await llm.ainvoke([("system", system), ("user", "\n".join(lines))])
+    return str(msg.content).strip()[:1000]
 
 
 class RateLimit:
@@ -382,8 +414,10 @@ class HealthWatch:
 
 
 class Notifier:
-    def __init__(self, pool, send_request, send_text, *, grace: float = 90, per_minute: int = 10):
+    def __init__(self, pool, send_request, send_text, *, grace: float = 90, per_minute: int = 10,
+                 explain=None):
         self.pool, self.send_request, self.send_text = pool, send_request, send_text
+        self.explain = explain
         self.grace = grace
         self.limit = RateLimit(per_minute, 60)
         self.health = HealthWatch()
@@ -392,8 +426,8 @@ class Notifier:
         now = now or datetime.now(timezone.utc)
         async with self.pool.connection() as conn:
             rows = await _fetch(conn,
-                "SELECT id, source, host, port, attempts, justification, provenance, context"
-                " FROM egress_request WHERE status = 'pending' AND notified_at IS NULL"
+                "SELECT id, source, host, port, attempts, justification, provenance, context,"
+                " model_justification FROM egress_request WHERE status = 'pending' AND notified_at IS NULL"
                 " AND (justification IS NOT NULL OR first_attempt < %s) ORDER BY id LIMIT 50",
                 (now - timedelta(seconds=self.grace),))
             alerts = await _fetch(conn, "SELECT id, component, kind, detail FROM egress_alert"
@@ -401,12 +435,15 @@ class Notifier:
             beats = await _fetch(conn, "SELECT component, boot_id, extract(epoch FROM now() - ts)"
                                        " FROM egress_heartbeat", ())
 
-        keys = ("id", "source", "host", "port", "attempts", "justification", "provenance", "context")
+        keys = ("id", "source", "host", "port", "attempts", "justification", "provenance", "context",
+                "model_justification")
         sent, digest = [], []
         for r in rows:
             req = dict(zip(keys, r))
             if isinstance(req["provenance"], str):
                 req["provenance"] = json.loads(req["provenance"])
+            if self.explain and not req["justification"] and not req["model_justification"]:
+                await self._explain(req)
             if self.limit.take(time.monotonic()):
                 await self.send_request(req)
                 sent.append(req["id"])
@@ -427,6 +464,16 @@ class Notifier:
             if alerts:
                 await conn.execute("UPDATE egress_alert SET notified_at = now() WHERE id = ANY(%s)",
                                    ([a[0] for a in alerts],))
+
+    async def _explain(self, req: dict) -> None:
+        try:
+            req["model_justification"] = await self.explain(req) or None
+        except Exception:  # noqa: BLE001 - send the request unexplained rather than not at all
+            log.exception("egress #%s: model explanation failed", req["id"])
+            return
+        async with self.pool.connection() as conn:
+            await conn.execute("UPDATE egress_request SET model_justification = %s WHERE id = %s",
+                               (req["model_justification"], req["id"]))
 
     async def loop(self, interval: float = 5) -> None:
         while True:

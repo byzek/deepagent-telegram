@@ -11,8 +11,7 @@ general:
   contact_url: false
 
 server:
-  # Placeholder — the official image replaces this with $SEARXNG_SECRET on first
-  # boot. If yours doesn't, set a real value here (openssl rand -hex 32).
+  # Placeholder: SEARXNG_SECRET (set in docker-compose.yml) overrides it.
   secret_key: "ultrasecretkey"
   # Bot limiter is meant for public instances. This one is only reachable by the
   # agent on the internal network, so disable it to avoid throttling ourselves.

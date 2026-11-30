@@ -128,13 +128,15 @@ services:
       valkey:
         condition: service_healthy
     environment:
+      # Overrides server.secret_key in settings.yml.
       SEARXNG_SECRET: ${SEARXNG_SECRET}
+      # Otherwise the entrypoint chowns ./searxng to its own uid on every start,
+      # which breaks `git pull` on the host.
+      FORCE_OWNERSHIP: "false"
       # Base URL is internal-only; the value below just silences a warning.
       SEARXNG_BASE_URL: http://localhost:8080/
     volumes:
-      # Read-write so the image entrypoint can inject SEARXNG_SECRET into
-      # settings.yml on first boot. See README if your image doesn't auto-inject.
-      - ./searxng:/etc/searxng
+      - ./searxng:/etc/searxng:ro
     # Engine traffic goes through the enforcer (outgoing.proxies in
     # searxng/settings.yml); the debug UI is published by `edge`.
     networks: [agentnet]

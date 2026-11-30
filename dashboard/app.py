@@ -244,7 +244,7 @@ async def _safe_rows(sql: str, params=()):
 @app.get("/api/egress")
 async def egress():
     cols = ("id, source, host, port, status, attempts, first_attempt, last_attempt, justification,"
-            " provenance, context, decided_by, decided_at")
+            " provenance, context, model_justification, decided_by, decided_at")
     pending = await _safe_rows(f"SELECT {cols} FROM egress_request WHERE status = 'pending'"
                                " ORDER BY id DESC LIMIT 100")
     recent = await _safe_rows(f"SELECT {cols} FROM egress_request WHERE status <> 'pending'"
@@ -603,7 +603,9 @@ async function egPost(url,body){
 function egProv(r){
   const p=r.provenance||{}, out=[];
   if(p.untrusted)out.push('<b style="color:#f85149">⚠ untrusted content entered this turn</b>');
-  out.push(r.justification?esc(r.justification):'<span class="mut">no justification yet</span>');
+  out.push(r.justification?esc(r.justification)
+    :r.model_justification?'<span class="mut">model\\'s explanation (no conversation asked for this):</span> '+esc(r.model_justification)
+    :'<span class="mut">no justification yet</span>');
   if(r.context)out.push('<span class="mut">context:</span> '+esc(r.context));
   if(p.user_message)out.push('<span class="mut">user:</span> '+esc(p.user_message));
   if(p.trigger)out.push('<span class="mut">trigger:</span> <code>'+esc(p.trigger)+'</code>');

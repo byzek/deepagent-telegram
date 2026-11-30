@@ -30,6 +30,7 @@ allow:
 
   # --- searxng (engines enabled in searxng/settings.yml) --------------------
   - {source: searxng, host: www.google.com, ports: [443]}
+  - {source: searxng, host: cse.google.com, ports: [443]}
   - {source: searxng, host: www.bing.com, ports: [443]}
   - {source: searxng, host: duckduckgo.com, ports: [443]}
   - {source: searxng, host: html.duckduckgo.com, ports: [443]}
