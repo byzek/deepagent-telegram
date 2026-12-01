@@ -128,11 +128,18 @@ class FakeConn:
             return Cur(self.beats)
         if s.startswith("UPDATE egress_request SET resume ="):
             origin, rid = params
-            r[rid]["resume"] = json.loads(origin)
+            for i in rid if isinstance(rid, list) else [rid]:
+                if "status = 'pending'" not in s or r[i]["status"] == "pending":
+                    r[i]["resume"] = json.loads(origin)
+            return Cur([])
+        if s.startswith("SELECT id, resume FROM egress_request"):
+            return Cur([(x["id"], x["resume"]) for x in r.values() if x["status"] == "approved"
+                        and x.get("resume") and not x.get("resumed_at")])
+        if s.startswith("UPDATE egress_request SET resumed_at = COALESCE"):
+            r[params[0]]["resumed_at"] = r[params[0]].get("resumed_at") or T0
             return Cur([])
         if s.startswith("UPDATE egress_request SET resumed_at = now()"):
-            rows = [x for x in r.values() if x["status"] == "approved" and x.get("resume")
-                    and not x.get("resumed_at")]
+            rows = [r[i] for i in params[0] if not r[i].get("resumed_at")]
             for x in rows:
                 x["resumed_at"] = T0
             return Cur([(x["id"], x["source"], x["host"], x["port"], x["decided_by"], x["resume"],
@@ -270,6 +277,72 @@ def test_pending_request_remembers_where_to_resume():
     asyncio.run(egress.request_access(pool, "Install the requests package for the user",
                                       request_id=other, wait_seconds=0.03, poll=0.01))
     assert not pool.conn.reqs[other].get("resume"), "no turn, nowhere to resume"
+
+
+def test_noted_request_remembers_where_to_resume():
+    pool = FakePool()
+    rid = pool.conn.add("sandbox", "pypi.org")
+    blocked = pool.conn.add("sandbox", "pastebin.com", status="blocked")
+    tok = egress.begin_turn("install requests", origin=ORIGIN)
+    try:
+        asyncio.run(egress.notes_since(pool, T0 - timedelta(seconds=1), ("sandbox",)))
+    finally:
+        egress.end_turn(tok)
+    assert pool.conn.reqs[rid]["resume"] == ORIGIN, "approving it later must wake this thread"
+    assert not pool.conn.reqs[blocked].get("resume"), "blocked can never be approved"
+
+    other = pool.conn.add("sandbox", "files.pythonhosted.org")
+    asyncio.run(egress.notes_since(pool, T0 - timedelta(seconds=1), ("sandbox",)))
+    assert not pool.conn.reqs[other].get("resume"), "no turn, nowhere to resume"
+
+
+def test_resume_waits_for_the_turn_to_end():
+    pool = FakePool()
+    rid = pool.conn.add("sandbox", "pypi.org")
+    pool.conn.reqs[rid]["resume"] = ORIGIN
+    asyncio.run(egress.decide(pool, rid, "once", "telegram:1"))
+    runs = []
+
+    async def run(origin, prompt):
+        runs.append(origin)
+
+    tok = egress.begin_turn("install requests", origin=ORIGIN)
+    try:
+        asyncio.run(egress.resume_once(pool, run))
+        assert runs == [], "the thread's turn is still running"
+    finally:
+        egress.end_turn(tok)
+    asyncio.run(egress.resume_once(pool, run))
+    assert runs == [ORIGIN]
+
+
+def test_approval_seen_in_the_turn_does_not_resume_again():
+    pool = FakePool()
+    rid = pool.conn.add("sandbox", "pypi.org")
+    runs = []
+
+    async def run(origin, prompt):
+        runs.append(origin)
+
+    async def go():
+        await egress.notes_since(pool, T0 - timedelta(seconds=1), ("sandbox",))
+
+        async def approver():
+            await asyncio.sleep(0.05)
+            await egress.decide(pool, rid, "once", "telegram:1")
+        task = asyncio.create_task(approver())
+        out = await egress.request_access(pool, "Install the requests package for the user's script",
+                                          request_id=rid, wait_seconds=2, poll=0.01)
+        await task
+        return out
+
+    tok = egress.begin_turn("install requests", origin=ORIGIN)
+    try:
+        assert asyncio.run(go()).startswith("APPROVED")
+    finally:
+        egress.end_turn(tok)
+    asyncio.run(egress.resume_once(pool, run))
+    assert runs == [], "the turn already retried it"
 
 
 def test_resume_once_runs_one_turn_per_thread_after_approval():

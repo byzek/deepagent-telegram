@@ -26,6 +26,7 @@ import json
 import logging
 import re
 import time
+from collections import Counter
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
@@ -125,15 +126,27 @@ async def ensure_role(pool, password: str) -> None:
 _turn: ContextVar[dict | None] = ContextVar("egress_turn", default=None)
 
 _UNTRUSTED = re.compile(r"\b(curl|wget|pip3?|git|npm|uv|apt)\b|https?://", re.I)
+# Conversations with a turn in progress; their resumes wait until it ends.
+_active: Counter[str] = Counter()
+
+
+def _key(origin: dict) -> str:
+    return json.dumps(origin, sort_keys=True)
 
 
 def begin_turn(user_message: str, origin: dict | None = None):
     """`origin` (platform, user_id, chat_id, thread) is where a late approval resumes."""
+    if origin:
+        _active[_key(origin)] += 1
     return _turn.set({"user_message": (user_message or "")[:500], "trigger": None, "untrusted": False,
                       "origin": origin})
 
 
 def end_turn(token) -> None:
+    if (where := origin()) and _active[_key(where)] > 0:
+        _active[_key(where)] -= 1
+        if not _active[_key(where)]:
+            del _active[_key(where)]
     _turn.reset(token)
 
 
@@ -211,6 +224,12 @@ async def notes_since(pool, since: datetime, sources, context: str | None = None
                     " context = COALESCE(context, %s) WHERE id = ANY(%s)",
                     (json.dumps(snapshot()), context, [r["id"] for r in rows]),
                 )
+                if (where := origin()) is not None:
+                    await conn.execute(
+                        "UPDATE egress_request SET resume = %s::jsonb WHERE id = ANY(%s)"
+                        " AND status = 'pending' AND resumed_at IS NULL",
+                        (json.dumps(where), [r["id"] for r in rows]),
+                    )
     except Exception:  # noqa: BLE001 - egress bookkeeping must never break a tool call
         log.exception("egress note lookup failed")
         return ""
@@ -291,6 +310,9 @@ async def request_access(pool, justification: str, request_id: int | None = None
             (status,) = (await (await conn.execute(
                 "SELECT status FROM egress_request WHERE id = %s", (req["id"],))).fetchone())
         if status == "approved":
+            async with pool.connection() as conn:
+                await conn.execute("UPDATE egress_request SET resumed_at = COALESCE(resumed_at, now())"
+                                   " WHERE id = %s", (req["id"],))
             return f"APPROVED: {dest} is open for {req['source']}. Retry now."
         if status == "denied":
             return f"DENIED: a human refused {dest}. Don't retry it or work around it; tell the user."
@@ -355,19 +377,26 @@ def resume_prompt(reqs: list[dict]) -> str:
 async def resume_once(pool, run) -> None:
     """Claim approved requests an earlier turn gave up waiting on and call
     `run(origin, prompt)` once per conversation. Claiming first means a failed
-    or crashed turn never resumes twice."""
+    or crashed turn never resumes twice. A conversation whose turn is still
+    running waits: that turn may yet retry on its own."""
     async with pool.connection() as conn:
+        due = await _fetch(conn,
+            "SELECT id, resume FROM egress_request WHERE status = 'approved'"
+            " AND resume IS NOT NULL AND resumed_at IS NULL", ())
+        ids = [i for i, where in due
+               if _key(json.loads(where) if isinstance(where, str) else where) not in _active]
+        if not ids:
+            return
         rows = await _fetch(conn,
-            "UPDATE egress_request SET resumed_at = now() WHERE status = 'approved'"
-            " AND resume IS NOT NULL AND resumed_at IS NULL"
-            " RETURNING id, source, host, port, decided_by, resume, provenance", ())
+            "UPDATE egress_request SET resumed_at = now() WHERE id = ANY(%s) AND resumed_at IS NULL"
+            " RETURNING id, source, host, port, decided_by, resume, provenance", (ids,))
     groups: dict[str, list[dict]] = {}
     for r in rows:
         req = dict(zip(("id", "source", "host", "port", "decided_by", "resume", "provenance"), r))
         for k in ("resume", "provenance"):
             if isinstance(req[k], str):
                 req[k] = json.loads(req[k])
-        groups.setdefault(json.dumps(req["resume"], sort_keys=True), []).append(req)
+        groups.setdefault(_key(req["resume"]), []).append(req)
 
     async def one(reqs):
         try:

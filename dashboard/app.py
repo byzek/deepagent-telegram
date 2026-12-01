@@ -302,7 +302,10 @@ async def egress_history(
         "SELECT q.id, q.source, q.host, q.port, q.status, q.attempts, q.first_attempt, q.last_attempt,"
         " q.justification, q.model_justification, q.provenance, q.context, q.decided_by, q.decided_at,"
         " r.action AS rule_action, r.expires_at AS rule_expires_at,"
-        " (r.id IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at > now())) AS rule_active"
+        " (r.id IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at > now())) AS rule_active,"
+        " EXISTS (SELECT 1 FROM egress_rule d WHERE d.action = 'deny' AND d.source = q.source"
+        "  AND d.host = q.host AND d.port = q.port"
+        "  AND (d.expires_at IS NULL OR d.expires_at > now())) AS denied_by_rule"
         f" FROM egress_request q LEFT JOIN egress_rule r ON r.request_id = q.id {cond}"
         " ORDER BY q.last_attempt DESC, q.id DESC LIMIT %s OFFSET %s",
         (*params, limit, offset),
@@ -820,7 +823,9 @@ async function refreshEgress(){
 
 const EH_LIMIT=50; let ehOffset=0;
 function ehDecision(r){
-  if(r.status==='blocked')return '<span class="mut">blocked by a deny rule (revoke it above, or edit policy.yaml)</span>';
+  if(r.status==='blocked')return r.denied_by_rule
+    ?'<span class="mut">denied by an approver (revoke it above)</span>'
+    :'<span class="mut">hard-blocked by the deny feed or a policy.yaml deny; no approval can lift it</span>';
   if(r.status==='pending')return decideBtns(r.id);
   let s='<span class="mut">'+esc(r.decided_by||'')+(r.decided_at?' · '+new Date(r.decided_at).toLocaleString():'')+'</span>';
   if(r.rule_action)s+='<br>'+pill(r.rule_action)+' '+(r.rule_expires_at?'until '+new Date(r.rule_expires_at).toLocaleString():'always')+(r.rule_active?'':' <span class="mut">(expired)</span>');

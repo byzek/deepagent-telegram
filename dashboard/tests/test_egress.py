@@ -191,6 +191,14 @@ def test_history_filters_and_pages():
     assert all(s.startswith("SELECT") for s, _ in conn.sql)
 
 
+def test_history_tells_revocable_denies_from_hard_blocks():
+    c, conn = _client()
+    c.get("/api/egress/history")
+    [sel] = [s for s, _ in conn.sql if "FROM egress_request" in s and "LIMIT" in s]
+    assert "AS denied_by_rule" in sel and "d.action = 'deny'" in sel
+    assert "revoke it above" in dash._HTML and "deny feed" in dash._HTML
+
+
 def test_history_rejects_bad_filters():
     c, _ = _client()
     assert c.get("/api/egress/history", params={"status": "everything"}).status_code == 422
