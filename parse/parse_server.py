@@ -87,6 +87,11 @@ class Engine:
         self._model = None
         self._lock = threading.Lock()
 
+    def load(self):
+        with self._lock:
+            if self._model is None:
+                self._load()
+
     def _load(self):
         import torch
         from transformers import AutoModel, AutoProcessor, GenerationConfig
@@ -173,15 +178,10 @@ def main() -> None:
     if not TOKEN:
         raise SystemExit("PARSE_TOKEN is required")
     if os.environ.get("PARSE_PRELOAD", "true").lower() in ("1", "true", "yes"):
-        threading.Thread(target=lambda: ENGINE.parse(_blank()), daemon=True).start()
+        # Load only: a warm-up generation on a blank page can run to the token
+        # limit and hold the lock for minutes.
+        threading.Thread(target=ENGINE.load, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
-
-
-def _blank():
-    """Small white page, used to load and warm the model at boot."""
-    from PIL import Image
-
-    return Image.new("RGB", (256, 256), "white")
 
 
 if __name__ == "__main__":
