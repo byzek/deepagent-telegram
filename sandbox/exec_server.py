@@ -75,16 +75,20 @@ def _run(command: str, timeout: int | None = None) -> dict:
     # Files, not pipes: a backgrounded process inheriting stdout must not keep
     # us waiting after the shell itself has exited.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(
-            command,
-            shell=True,
-            cwd=WORKDIR,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=err,
-            start_new_session=True,  # own process group so we can kill children
-            env={**os.environ, "HOME": WORKDIR, "PIP_NO_INPUT": "1"},
-        )
+        try:
+            proc = subprocess.Popen(
+                command,
+                shell=True,
+                cwd=WORKDIR,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,  # own process group so we can kill children
+                env={**os.environ, "HOME": WORKDIR, "PIP_NO_INPUT": "1"},
+            )
+        except OSError as exc:  # e.g. E2BIG: the command exceeds the kernel's argument limit
+            return {"exit_code": 126, "stdout": "", "stderr": f"cannot run command: {exc}",
+                    "timed_out": False}
         timed_out = False
         try:
             proc.wait(timeout=timeout)

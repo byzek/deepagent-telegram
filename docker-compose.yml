@@ -167,6 +167,9 @@ services:
       NO_PROXY: localhost,127.0.0.1
       no_proxy: localhost,127.0.0.1
       SANDBOX_TOKEN: ${SANDBOX_TOKEN}
+      # onnxruntime (e.g. RapidOCR) otherwise posts usage telemetry to
+      # mobile.events.data.microsoft.com.
+      ORT_DISABLE_TELEMETRY: "1"
       SANDBOX_TIMEOUT: ${SANDBOX_TIMEOUT:-120}
       OP_SERVICE_ACCOUNT_TOKEN: ${OP_SERVICE_ACCOUNT_TOKEN}
     volumes:
@@ -218,6 +221,9 @@ services:
       NO_PROXY: localhost,127.0.0.1
       no_proxy: localhost,127.0.0.1
       VOICE_TOKEN: ${VOICE_TOKEN}
+      # Piper and faster-whisper's VAD run on onnxruntime, which otherwise posts
+      # usage telemetry to mobile.events.data.microsoft.com.
+      ORT_DISABLE_TELEMETRY: "1"
       WHISPER_MODEL: ${WHISPER_MODEL:-large-v3-turbo}
       WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
       WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}

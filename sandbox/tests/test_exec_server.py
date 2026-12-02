@@ -39,6 +39,12 @@ def test_timeout_reports_and_returns():
     assert time.monotonic() - start < exec_server.TIMEOUT + 5
 
 
+def test_oversized_command_is_an_error_not_a_crash():
+    res = exec_server._run("echo " + "x" * (os.sysconf("SC_ARG_MAX") + 1))
+    assert res["exit_code"] == 126 and not res["timed_out"]
+    assert "Argument list too long" in res["stderr"]
+
+
 def test_background_process_outlives_command():
     res = exec_server._run("nohup sleep 30 >/dev/null 2>&1 & echo $!")
     pid = int(res["stdout"].strip())

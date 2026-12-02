@@ -13,15 +13,13 @@ space anymore: what `execute` writes, `read_file` reads, and vice-versa. Only
 persistent, per-user `StoreBackend`, so genuinely durable data still lives in
 Postgres while ephemeral compute scratch lives in the sandbox.
 
-File I/O is proxied over the sandbox's authenticated `/execute` HTTP API:
-`execute()`/`aexecute()` run shell commands, and `upload_files()`/
-`download_files()` move bytes with base64 (see `app.sandbox_fs`). Everything is
+Everything goes over the sandbox's authenticated HTTP API: `execute()`/
+`aexecute()` run shell commands via `/execute`, and `upload_files()`/
+`download_files()` move raw bytes via `/write` and `/read`. Everything is
 scoped to the hardened, non-root, network-isolated container.
 """
 from __future__ import annotations
 
-import base64
-import binascii
 import logging
 
 import httpx
@@ -34,7 +32,7 @@ from deepagents.backends.sandbox import BaseSandbox
 
 from app import egress
 from app.config import settings
-from app.sandbox_fs import NO_OUTPUT, download_command, fs_error_code, upload_command
+from app.sandbox_fs import NO_OUTPUT, fs_error_code
 
 log = logging.getLogger(__name__)
 
@@ -71,29 +69,35 @@ def _client_timeout(timeout: int | None) -> float:
     return (timeout or settings.sandbox_timeout) + 15
 
 
-def _ok(resp: ExecuteResponse) -> bool:
-    # `None` means the backend couldn't determine an exit code; treat it as
-    # non-fatal (mirrors BaseSandbox.delete, which only fails on a definite
-    # non-zero) so a status-less success isn't reported as an error.
-    return resp.exit_code in (0, None)
+# File bytes go over the raw /write and /read endpoints, not shell commands:
+# a command carrying the file hits the kernel's 128 KiB argument limit, and
+# /execute output is clipped at 60k chars.
+def _write_request(path: str, content: bytes) -> dict:
+    return dict(url=f"{settings.sandbox_url}/write", params={"path": path}, content=content,
+                headers=_headers())
 
 
-def _upload_response(path: str, resp: ExecuteResponse) -> FileUploadResponse:
-    if not _ok(resp):
-        return FileUploadResponse(path=path, error=fs_error_code(resp.output))
-    return FileUploadResponse(path=path)
+def _read_request(path: str) -> dict:
+    return dict(url=f"{settings.sandbox_url}/read", json={"path": path}, headers=_headers())
 
 
-def _download_response(path: str, resp: ExecuteResponse) -> FileDownloadResponse:
-    if not _ok(resp):
-        return FileDownloadResponse(path=path, content=None, error=fs_error_code(resp.output))
-    if resp.output.strip() in ("", NO_OUTPUT):  # empty file
-        return FileDownloadResponse(path=path, content=b"")
+def _error(r: httpx.Response) -> str:
     try:
-        content = base64.b64decode(resp.output)
-    except (binascii.Error, ValueError) as exc:
-        return FileDownloadResponse(path=path, content=None, error=f"decode_failed: {exc}")
-    return FileDownloadResponse(path=path, content=content)
+        return r.json().get("error") or f"HTTP {r.status_code}"
+    except ValueError:
+        return f"HTTP {r.status_code}"
+
+
+def _upload_response(path: str, r: httpx.Response) -> FileUploadResponse:
+    if r.status_code == 200:
+        return FileUploadResponse(path=path)
+    return FileUploadResponse(path=path, error=fs_error_code(_error(r)))
+
+
+def _download_response(path: str, r: httpx.Response) -> FileDownloadResponse:
+    if r.status_code == 200:
+        return FileDownloadResponse(path=path, content=r.content)
+    return FileDownloadResponse(path=path, content=None, error=fs_error_code(_error(r)))
 
 
 class SandboxBackend(BaseSandbox):
@@ -151,20 +155,45 @@ class SandboxBackend(BaseSandbox):
         return _to_response(data)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        return [_upload_response(path, self.execute(upload_command(path, content)))
-                for path, content in files]
+        out: list[FileUploadResponse] = []
+        with httpx.Client(timeout=_client_timeout(None)) as client:
+            for path, content in files:
+                try:
+                    out.append(_upload_response(path, client.post(**_write_request(path, content))))
+                except httpx.HTTPError as exc:
+                    log.warning("Sandbox upload of %s failed: %s", path, exc)
+                    out.append(FileUploadResponse(path=path, error=str(exc)))
+        return out
 
     async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         out: list[FileUploadResponse] = []
-        for path, content in files:
-            out.append(_upload_response(path, await self._aexecute(upload_command(path, content), None)))
+        async with httpx.AsyncClient(timeout=_client_timeout(None)) as client:
+            for path, content in files:
+                try:
+                    out.append(_upload_response(path, await client.post(**_write_request(path, content))))
+                except httpx.HTTPError as exc:
+                    log.warning("Sandbox upload of %s failed: %s", path, exc)
+                    out.append(FileUploadResponse(path=path, error=str(exc)))
         return out
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        return [_download_response(path, self.execute(download_command(path))) for path in paths]
+        out: list[FileDownloadResponse] = []
+        with httpx.Client(timeout=_client_timeout(None)) as client:
+            for path in paths:
+                try:
+                    out.append(_download_response(path, client.post(**_read_request(path))))
+                except httpx.HTTPError as exc:
+                    log.warning("Sandbox download of %s failed: %s", path, exc)
+                    out.append(FileDownloadResponse(path=path, content=None, error=str(exc)))
+        return out
 
     async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         out: list[FileDownloadResponse] = []
-        for path in paths:
-            out.append(_download_response(path, await self._aexecute(download_command(path), None)))
+        async with httpx.AsyncClient(timeout=_client_timeout(None)) as client:
+            for path in paths:
+                try:
+                    out.append(_download_response(path, await client.post(**_read_request(path))))
+                except httpx.HTTPError as exc:
+                    log.warning("Sandbox download of %s failed: %s", path, exc)
+                    out.append(FileDownloadResponse(path=path, content=None, error=str(exc)))
         return out
