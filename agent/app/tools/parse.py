@@ -6,10 +6,8 @@ model, so a long PDF doesn't flood the context.
 """
 from __future__ import annotations
 
-import base64
 import logging
 import posixpath
-import shlex
 
 import httpx
 from langchain_core.tools import tool
@@ -18,29 +16,6 @@ from app.config import settings
 from app.tools import files
 
 log = logging.getLogger(__name__)
-
-# Raw bytes per /execute write; the base64 of this must stay well under the
-# kernel's 128 KiB single-argument limit for `sh -c`.
-_WRITE_CHUNK = 48 * 1024
-
-
-async def _write_sandbox_file(client: httpx.AsyncClient, path: str, data: bytes) -> None:
-    parent = posixpath.dirname(path) or "."
-    for i in range(0, max(len(data), 1), _WRITE_CHUNK):
-        blob = base64.b64encode(data[i:i + _WRITE_CHUNK]).decode("ascii")
-        redirect = ">" if i == 0 else ">>"
-        cmd = f"printf %s {shlex.quote(blob)} | base64 -d {redirect} {shlex.quote(path)}"
-        if i == 0:
-            cmd = f"mkdir -p {shlex.quote(parent)} && {cmd}"
-        r = await client.post(
-            f"{settings.sandbox_url}/execute",
-            json={"command": cmd},
-            headers={"X-Sandbox-Token": settings.sandbox_token},
-        )
-        r.raise_for_status()
-        res = r.json()
-        if res.get("exit_code"):
-            raise RuntimeError(f"writing {path}: {(res.get('stderr') or res.get('stdout')).strip()}")
 
 
 def build_parse_tools() -> list:
@@ -71,10 +46,10 @@ def build_parse_tools() -> list:
                 )
                 if r.status_code != 200:
                     return f"PARSE_ERROR: {r.json().get('error', f'HTTP {r.status_code}')}"
-                result = r.json()
-                text = "\n\n".join(f"<!-- page {p['page']} -->\n{p['markdown']}" for p in result["pages"])
-                out_path = posixpath.splitext(path)[0] + ".parsed.md"
-                await _write_sandbox_file(client, out_path, text.encode())
+            result = r.json()
+            text = "\n\n".join(f"<!-- page {p['page']} -->\n{p['markdown']}" for p in result["pages"])
+            out_path = posixpath.splitext(path)[0] + ".parsed.md"
+            await files.write_sandbox_file(out_path, text.encode())
         except Exception as exc:  # noqa: BLE001
             log.warning("parse_document failed: %s", exc)
             return f"PARSE_ERROR: {exc}"

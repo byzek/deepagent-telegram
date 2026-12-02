@@ -59,6 +59,18 @@ async def read_sandbox_file(path: str) -> bytes:
         return r.content
 
 
+async def write_sandbox_file(path: str, data: bytes) -> None:
+    async with httpx.AsyncClient(timeout=settings.sandbox_timeout + 15) as client:
+        r = await client.post(
+            f"{settings.sandbox_url}/write",
+            params={"path": path},
+            content=data,
+            headers={"X-Sandbox-Token": settings.sandbox_token},
+        )
+        if r.status_code != 200:
+            raise RuntimeError(r.json().get("error", f"HTTP {r.status_code}"))
+
+
 def build_file_tools() -> list:
     @tool
     async def send_file(path: str, kind: str = "auto", caption: str = "") -> str:

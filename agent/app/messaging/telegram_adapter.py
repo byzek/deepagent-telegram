@@ -3,8 +3,11 @@ alongside other adapters in one event loop."""
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import functools
 import logging
+import posixpath
+import re
 
 import telegramify_markdown
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
@@ -24,6 +27,7 @@ from telegram.ext import (
 from app import egress, practice, reflect, russian, threads, voice
 from app.config import settings
 from app.messaging.dispatch import chunk, handle_turn
+from app.tools import files
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +42,9 @@ _TYPING_REFRESH = 4.0
 # downscaled copies (~1280 is the usual largest), so no local resizing needed.
 # Each image is also stored in the thread, so smaller keeps history cheaper.
 _PHOTO_MAX_SIDE = 1280
+# Bot API getFile refuses anything larger.
+_DOWNLOAD_MAX = 20 * 1024 * 1024
+_UNSAFE_NAME = re.compile(r'[<>:"|?*\x00-\x1f]')
 
 
 def _authorized(update: Update) -> bool:
@@ -334,6 +341,46 @@ async def _on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _run_turn(update, context, (update.message.caption or "").strip(), [data])
 
 
+def inbox_path(filename: str | None, day: dt.date) -> str:
+    name = _UNSAFE_NAME.sub("_", posixpath.basename((filename or "").replace("\\", "/"))).strip()
+    return f"/workspace/inbox/{day.isoformat()}/{name if name not in ('', '.', '..') else 'file'}"
+
+
+def document_note(path: str, size: int, mime: str | None, caption: str) -> str:
+    human = f"{size / 1024 / 1024:.1f} MB" if size >= 1024 * 1024 else f"{max(size // 1024, 1)} KB"
+    note = f"[The user sent a file, saved at {path} ({human}{', ' + mime if mime else ''}).]"
+    return f"{note}\n\n{caption}" if caption else note
+
+
+async def save_incoming(bot, document, day: dt.date) -> str:
+    """Download a Telegram document into the sandbox inbox; returns its path."""
+    if (document.file_size or 0) > _DOWNLOAD_MAX:
+        raise ValueError("That file is too big: Telegram bots can only download files up to 20 MB.")
+    file = await bot.get_file(document.file_id)
+    data = bytes(await file.download_as_bytearray())
+    path = inbox_path(document.file_name, day)
+    await files.write_sandbox_file(path, data)
+    return path
+
+
+async def _on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        log.info("Ignoring Telegram document from %s", update.effective_user)
+        return
+    doc = update.message.document
+    try:
+        path = await save_incoming(context.bot, doc, dt.datetime.now(settings.scheduler_tz()).date())
+    except ValueError as exc:
+        await _send(update.message, str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001
+        log.exception("saving document failed")
+        await _send(update.message, f"I couldn't save that file: {exc}")
+        return
+    caption = (update.message.caption or "").strip()
+    await _run_turn(update, context, document_note(path, doc.file_size or 0, doc.mime_type, caption))
+
+
 async def _on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         log.info("Ignoring Telegram voice note from %s", update.effective_user)
@@ -440,6 +487,7 @@ def _build(ctx) -> Application:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _on_message))
     app.add_handler(MessageHandler(filters.PHOTO, _on_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, _on_voice))
+    app.add_handler(MessageHandler(filters.Document.ALL, _on_document))
     return app
 
 

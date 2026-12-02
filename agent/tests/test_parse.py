@@ -6,11 +6,9 @@ Run:  pytest tests/test_parse.py   (from agent/)
 from __future__ import annotations
 
 import asyncio
-import base64
 import dataclasses
 import json
 import os
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -35,14 +33,8 @@ def _mock_http(monkeypatch, handler):
                         lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
 
 
-def _written(requests) -> bytes:
-    """Reassemble what the /execute calls wrote into the sandbox."""
-    out = b""
-    for r in requests:
-        if r.url.path == "/execute":
-            blob = re.search(r"printf %s '?([A-Za-z0-9+/=]+)'?", json.loads(r.content)["command"])[1]
-            out += base64.b64decode(blob)
-    return out
+def _writes(requests) -> list:
+    return [r for r in requests if r.url.path == "/write"]
 
 
 def _service(seen, pages):
@@ -52,7 +44,7 @@ def _service(seen, pages):
             return httpx.Response(200, content=PDF)
         if request.url.path == "/parse":
             return httpx.Response(200, json={"page_count": 9, "pages": pages})
-        return httpx.Response(200, json={"exit_code": 0, "stdout": "", "stderr": "", "timed_out": False})
+        return httpx.Response(200, json={"path": request.url.params["path"], "bytes": len(request.content)})
     return handler
 
 
@@ -73,23 +65,22 @@ def test_parses_saves_and_previews(monkeypatch):
     assert call.url.path == "/parse" and call.url.params["pages"] == "2-3"
     assert call.headers["X-Parse-Token"] == "tok" and call.content == PDF
 
-    saved = _written(seen).decode()
+    [write] = _writes(seen)
+    assert write.url.params["path"] == "/workspace/docs/report.parsed.md"
+    saved = write.content.decode()
     assert "<!-- page 2 -->\n# Title\n\nHello" in saved and "<!-- page 3 -->\n| a |" in saved
-    assert "/workspace/docs/report.parsed.md" in json.loads(seen[2].content)["command"]
     assert "/workspace/docs/report.parsed.md" in out and "2 of 9 pages" in out
     assert "# Title" in out
 
 
-def test_long_output_is_chunked_and_preview_clipped(monkeypatch):
+def test_long_output_is_saved_whole_and_preview_clipped(monkeypatch):
     seen = []
     big = "x" * 300_000
     _mock_http(monkeypatch, _service(seen, [{"page": 1, "markdown": big}]))
     out = asyncio.run(_tools(monkeypatch, parse_preview_chars=1000)["parse_document"].ainvoke(
         {"path": "scan.png"}))
-    writes = [r for r in seen if r.url.path == "/execute"]
-    assert len(writes) > 1
-    assert all(len(json.loads(r.content)["command"]) < 100_000 for r in writes)
-    assert big in _written(seen).decode()
+    [write] = _writes(seen)
+    assert big in write.content.decode()
     assert "scan.parsed.md" in out and len(out) < 2000
 
 

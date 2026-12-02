@@ -73,6 +73,30 @@ def test_send_file_reports_errors(monkeypatch):
     assert out == "FILE_ERROR: file_not_found" and box == []
 
 
+def test_write_sandbox_file_posts_raw_bytes(monkeypatch):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"path": "/workspace/a b.pdf", "bytes": 4})
+
+    _mock_http(monkeypatch, handler)
+    asyncio.run(files.write_sandbox_file("/workspace/a b.pdf", b"\x00pdf"))
+    [r] = seen
+    assert r.url.path == "/write" and r.url.params["path"] == "/workspace/a b.pdf"
+    assert r.content == b"\x00pdf" and "X-Sandbox-Token" in r.headers
+
+
+def test_write_sandbox_file_raises_on_error(monkeypatch):
+    _mock_http(monkeypatch, lambda r: httpx.Response(400, json={"error": "path outside workspace"}))
+    try:
+        asyncio.run(files.write_sandbox_file("../x", b"x"))
+    except RuntimeError as exc:
+        assert "path outside workspace" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError")
+
+
 def test_voice_tool_only_with_voice_service(monkeypatch):
     assert "send_voice_message" not in _tools(monkeypatch)
     tools = _tools(monkeypatch, "http://voice:8000")

@@ -8,6 +8,7 @@ from app.tools.parse import build_parse_tools
 from app.tools.russian import build_russian_tools
 from app.tools.schedule import build_schedule_tools
 from app.tools.search import build_search_tools
+from app.tools.share import build_share_tools
 from app.tools.skills import build_skill_tools
 
 __all__ = [
@@ -16,6 +17,7 @@ __all__ = [
     "build_file_tools",
     "build_image_tools",
     "build_search_tools",
+    "build_share_tools",
     "build_memory_tools",
     "build_network_tools",
     "build_parse_tools",

@@ -29,6 +29,7 @@ from app.tools import (
     build_russian_tools,
     build_schedule_tools,
     build_search_tools,
+    build_share_tools,
     build_skill_tools,
 )
 
@@ -182,6 +183,7 @@ def build_tools(pool) -> list:
         *build_egress_tools(pool),
         *build_file_tools(),
         *build_parse_tools(),
+        *build_share_tools(pool),
         *build_network_tools(pool),
         *build_russian_tools(pool),
         *build_deliberate_tools(),

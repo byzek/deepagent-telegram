@@ -19,6 +19,7 @@ import signal
 import subprocess
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 log = logging.getLogger("sandbox")
@@ -47,6 +48,16 @@ def _read_file(path: str) -> bytes:
         raise ValueError(f"file larger than {MAX_FILE // (1024 * 1024)} MB")
     with open(full, "rb") as f:
         return f.read()
+
+
+def _write_file(path: str, data: bytes) -> str:
+    full = _resolve(path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    tmp = f"{full}.part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, full)
+    return full
 
 
 def _read_clipped(f) -> str:
@@ -108,13 +119,28 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path not in ("/execute", "/read"):
+        url = urlsplit(self.path)
+        if url.path not in ("/execute", "/read", "/write"):
             self._json(404, {"error": "not found"})
             return
 
         supplied = self.headers.get("X-Sandbox-Token", "")
         if not TOKEN or not hmac.compare_digest(supplied, TOKEN):
             self._json(401, {"error": "unauthorized"})
+            return
+
+        if url.path == "/write":
+            path = parse_qs(url.query).get("path", [""])[0]
+            length = int(self.headers.get("Content-Length", "0"))
+            if not path or length > MAX_FILE:
+                self._json(400, {"error": f"need ?path= and a body up to {MAX_FILE // (1024 * 1024)} MB"})
+                return
+            try:
+                full = _write_file(path, self.rfile.read(length))
+            except (ValueError, OSError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, {"path": full, "bytes": length})
             return
 
         try:
@@ -124,7 +150,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": f"bad request: {exc}"})
             return
 
-        if self.path == "/read":
+        if url.path == "/read":
             try:
                 body = _read_file(str(data["path"]))
             except FileNotFoundError:

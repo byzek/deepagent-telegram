@@ -175,6 +175,14 @@ class Settings:
     parse_timeout: float = float(os.environ.get("PARSE_TIMEOUT", "3600"))
     parse_preview_chars: int = int(os.environ.get("PARSE_PREVIEW_CHARS", "6000"))
 
+    # --- SMB share (save_to_share) -------------------------------------------
+    # All three set = the tool exists. Credentials come from the 1Password item
+    # (its `username` and `password` fields), read inside the sandbox.
+    smb_server: str = os.environ.get("SMB_SERVER", "")
+    smb_share: str = os.environ.get("SMB_SHARE", "")
+    smb_dir: str = os.environ.get("SMB_DIR", "")
+    smb_op_item: str = os.environ.get("SMB_OP_ITEM", "")
+
     # --- Russian conversation practice (/russian) --------------------------------
     russian_at: str = os.environ.get("RUSSIAN_AT", "08:00")
     russian_every_minutes: int = int(os.environ.get("RUSSIAN_EVERY_MINUTES", "1440"))

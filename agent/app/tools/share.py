@@ -1,0 +1,63 @@
+"""Copy sandbox files to the user's SMB share, on request.
+
+The copy runs in the sandbox (`/app/smb_save.py`), which reads the share's
+username and password from 1Password itself, so they never pass through the
+agent or the model. Only paths and the share's location come from here.
+"""
+from __future__ import annotations
+
+import logging
+import posixpath
+import shlex
+
+import httpx
+from langchain_core.tools import tool
+
+from app import egress
+from app.config import settings
+
+log = logging.getLogger(__name__)
+
+
+def build_share_tools(pool=None) -> list:
+    if not (settings.smb_server and settings.smb_share and settings.smb_op_item):
+        return []
+    where = f"\\\\{settings.smb_server}\\{settings.smb_share}" + (
+        "\\" + settings.smb_dir.strip("/").replace("/", "\\") if settings.smb_dir.strip("/") else "")
+
+    async def save_to_share(path: str, folder: str = "", name: str = "") -> str:
+        folder = "/".join(p for p in (settings.smb_dir.strip("/"), folder.strip("/")) if p)
+        cmd = ["python3", "/app/smb_save.py", "--server", settings.smb_server,
+               "--share", settings.smb_share, "--dir", folder, "--op-item", settings.smb_op_item]
+        if name:
+            cmd += ["--name", posixpath.basename(name)]
+        cmd.append(path)
+        egress.mark("save_to_share")
+        since = egress.now()
+        try:
+            async with httpx.AsyncClient(timeout=settings.sandbox_timeout + 15) as client:
+                r = await client.post(
+                    f"{settings.sandbox_url}/execute",
+                    json={"command": shlex.join(cmd), "timeout": settings.sandbox_timeout},
+                    headers={"X-Sandbox-Token": settings.sandbox_token},
+                )
+                r.raise_for_status()
+                res = r.json()
+        except Exception as exc:  # noqa: BLE001 - surface a usable message to the model
+            log.warning("save_to_share failed: %s", exc)
+            res = {"exit_code": 1, "stderr": str(exc)}
+        if res.get("exit_code") == 0:
+            return res.get("stdout", "").strip()
+        out = f"SHARE_ERROR: {(res.get('stderr') or res.get('stdout') or 'failed').strip()}"
+        note = await egress.notes_since(pool, since, ("sandbox",))
+        return out + (f"\n\n{note}" if note else "")
+
+    save_to_share.__doc__ = (
+        "Copy a file from the sandbox workspace (e.g. a document the user sent, "
+        f"under /workspace/inbox/) to the user's SMB file share at {where}. Only "
+        "do this when the user asks. `folder` is an optional subfolder inside that "
+        "location (created if missing); `name` renames the copy. Never overwrites: "
+        "if the name is taken, pick another name or ask. Returns the saved path or "
+        "SHARE_ERROR."
+    )
+    return [tool(save_to_share)]
