@@ -8,7 +8,9 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 ARG PARSE_REVISION=ea2e1fe486bea3e7d0d505df9bafa4ad562407a0
 RUN uvx --from "huggingface_hub>=1.24" hf download nvidia/Nemotron-3.5-Parse \
         --revision "$PARSE_REVISION" --local-dir /opt/parse35 \
-        --exclude "assets/*" "dflash2/*" "reference/*" "tests/*" ".eval_results/*" "model-cards/*" \
+        --exclude "assets/*" --exclude "dflash2/*" --exclude "reference/*" --exclude "tests/*" \
+        --exclude ".eval_results/*" --exclude "model-cards/*" \
+    && test -s /opt/parse35/model.safetensors \
     && rm -rf /opt/parse35/.cache
 
 FROM python:3.12-slim
