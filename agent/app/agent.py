@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-import httpx
 from deepagents import create_deep_agent
 from deepagents import MemoryMiddleware
 from deepagents.backends import CompositeBackend, StoreBackend
@@ -77,7 +76,9 @@ def _build_model() -> ChatOpenAI:
         # Don't auto-retry: a genuine stall shouldn't silently restart (and
         # duplicate) a long generation; a working stream never trips the timeout.
         max_retries=0,
-        timeout=httpx.Timeout(connect=30.0, read=idle, write=30.0, pool=30.0),
+        # (connect, read, write, pool). A tuple, not httpx.Timeout: openai now
+        # builds its client on httpx2, which rejects httpx's Timeout class.
+        timeout=(30.0, idle, 30.0, 30.0),
         # deepagents' UnsupportedContentMiddleware reads this to strip blocks the
         # model can't take; with no profile it assumes everything is supported.
         profile={

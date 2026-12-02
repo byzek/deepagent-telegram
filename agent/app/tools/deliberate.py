@@ -6,7 +6,6 @@ import asyncio
 import logging
 import re
 
-import httpx
 from langchain.tools import tool
 from langchain_openai import ChatOpenAI
 
@@ -28,7 +27,7 @@ def _model(temperature: float) -> ChatOpenAI:
         streaming=True,
         stream_usage=True,
         max_retries=0,
-        timeout=httpx.Timeout(connect=30.0, read=idle, write=30.0, pool=30.0),
+        timeout=(30.0, idle, 30.0, 30.0),  # tuple: see agent._build_model
     )
 
 
