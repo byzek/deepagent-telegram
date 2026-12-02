@@ -24,12 +24,21 @@ def build_parse_tools() -> list:
 
     @tool
     async def parse_document(path: str, pages: str = "") -> str:
-        """Extract the text, tables, charts and reading order of a PDF or a
-        page image (scan, photo of a page, slide, form) in the sandbox
-        workspace as Markdown, using a local document-parsing model. Prefer
-        this over pdftotext/OCR for scans, tables and multi-column layouts.
+        """Read a PDF or page image in the sandbox workspace with Nemotron
+        Parse, a local document-understanding model: text, tables (as HTML),
+        charts, reading order and headings, as Markdown.
+
+        Which tool to use: a PDF with a real text layer (made on a computer,
+        not scanned) gives its exact text instantly with pymupdf in the
+        sandbox (`page.get_text()`); that's fine for a quick read, search or
+        quoting prose. Use this tool instead when the page is a scan or photo
+        (get_text returns little or nothing), or when layout matters: tables,
+        forms, receipts, statements, charts, multi-column pages. It replaces
+        OCR (RapidOCR, tesseract) for document pages. Check numbers you will
+        act on (IDs, VINs, totals) against the source.
+
         `pages` selects 1-based pages like "1-3,7" (default all, max 50 per
-        call). Slow: tens of seconds per page, so pick pages for long
+        call). Slow: about 30 seconds per page, so pick pages for long
         documents. The full Markdown is saved as <name>.parsed.md next to the
         file; you get its path and a preview. Read or grep that file for more."""
         try:

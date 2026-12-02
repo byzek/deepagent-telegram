@@ -1,6 +1,7 @@
-"""Copy a workspace file to an SMB share.
+"""Copy a workspace file to an SMB share, or list one of its folders.
 
     python3 /app/smb_save.py --server H --share S --dir D --op-item op://Vault/Item [--name N] PATH
+    python3 /app/smb_save.py --server H --share S --dir D --op-item op://Vault/Item --list
 
 The username and password are read from the 1Password item (`op read`) and
 never printed. The sandbox has no route to the LAN, so SMB rides an HTTP
@@ -45,11 +46,28 @@ def tunnel(addr, proxy: str, timeout=None) -> socket.socket:
     return sock
 
 
-def unc(server: str, share: str, folder: str, name: str) -> str:
+def unc(server: str, share: str, folder: str, name: str = "") -> str:
     parts = [p for p in folder.replace("\\", "/").split("/") if p]
     if ".." in parts:
         raise ValueError("folder may not contain '..'")
-    return "\\".join(["\\\\" + server, share, *parts, name])
+    return "\\".join(["\\\\" + server, share, *parts, *([name] if name else [])])
+
+
+def _size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n} {unit}" if unit == "B" else f"{n:.0f} {unit}"
+        n /= 1024
+
+
+def listing(entries, limit: int = 200) -> str:
+    """entries: (name, is_dir, size). Folders first, dotfiles hidden."""
+    shown = sorted((e for e in entries if not e[0].startswith(".")),
+                   key=lambda e: (not e[1], e[0].lower()))
+    lines = [f"{n}/" if d else f"{n}  ({_size(s)})" for n, d, s in shown[:limit]]
+    if len(shown) > limit:
+        lines.append(f"...and {len(shown) - limit} more")
+    return "\n".join(lines) or "(empty folder)"
 
 
 def _op(ref: str) -> str:
@@ -60,7 +78,7 @@ def _op(ref: str) -> str:
     return res.stdout.strip()
 
 
-def save(args) -> str:
+def _session(args):
     import smbclient
     import smbprotocol.transport
 
@@ -68,11 +86,24 @@ def save(args) -> str:
     if proxy:
         smbprotocol.transport.socket.create_connection = (
             lambda addr, timeout=None, *a, **k: tunnel(addr, proxy, timeout))
+    smbclient.register_session(args.server, username=_op(f"{args.op_item}/username"),
+                               password=_op(f"{args.op_item}/password"), connection_timeout=30)
+    return smbclient
+
+
+def list_folder(args) -> str:
+    folder = unc(args.server, args.share, args.dir)
+    smbclient = _session(args)
+    entries = [(e.name, e.is_dir(), 0 if e.is_dir() else e.stat().st_size)
+               for e in smbclient.scandir(folder)]
+    return f"{folder}\n{listing(entries)}"
+
+
+def save(args) -> str:
     name = args.name or os.path.basename(args.path)
     dest = unc(args.server, args.share, args.dir, name)
     with open(args.path, "rb") as src:
-        smbclient.register_session(args.server, username=_op(f"{args.op_item}/username"),
-                                   password=_op(f"{args.op_item}/password"), connection_timeout=30)
+        smbclient = _session(args)
         smbclient.makedirs(dest.rsplit("\\", 1)[0], exist_ok=True)
         with smbclient.open_file(dest, mode="xb") as out:
             size = 0
@@ -89,10 +120,13 @@ def main() -> None:
     ap.add_argument("--dir", default="")
     ap.add_argument("--op-item", required=True)
     ap.add_argument("--name", default="")
-    ap.add_argument("path")
+    ap.add_argument("--list", action="store_true", help="list --dir instead of saving")
+    ap.add_argument("path", nargs="?")
     args = ap.parse_args()
+    if not args.list and not args.path:
+        ap.error("PATH is required unless --list")
     try:
-        print(save(args))
+        print(list_folder(args) if args.list else save(args))
     except Exception as exc:  # noqa: BLE001 - one line for the agent, no traceback
         msg = "file already exists on the share; pass another name or folder" \
             if type(exc).__name__ == "SMBOSError" and "exist" in str(exc).lower() else exc

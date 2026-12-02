@@ -62,6 +62,23 @@ def test_unc_path():
     assert smb_save.unc("h", "s", "/x//y/", "a.pdf") == r"\\h\s\x\y\a.pdf"
 
 
+def test_unc_folder_without_name():
+    assert smb_save.unc("h", "s", "scanned documents/cars") == r"\\h\s\scanned documents\cars"
+    assert smb_save.unc("h", "s", "") == r"\\h\s"
+
+
+def test_listing_puts_folders_first_and_hides_dotfiles():
+    entries = [("b.pdf", False, 2048), ("taxes", True, 0), (".DS_Store", False, 6), ("A", True, 0),
+               ("a.txt", False, 10)]
+    assert smb_save.listing(entries) == "A/\ntaxes/\na.txt  (10 B)\nb.pdf  (2 KB)"
+    assert smb_save.listing([]) == "(empty folder)"
+
+
+def test_listing_is_capped():
+    out = smb_save.listing([(f"f{i:03}", False, 1) for i in range(300)], limit=200)
+    assert out.count("\n") == 200 and out.endswith("...and 100 more")
+
+
 def test_folder_cannot_climb_out_of_base():
     for bad in ("..", "a/../../b", "../x"):
         try:

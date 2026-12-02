@@ -62,6 +62,24 @@ def test_runs_smb_save_with_config(monkeypatch):
     assert out.startswith("saved \\\\192.168.2.114\\docs\\Telegram\\tax\\a b.pdf")
 
 
+def test_list_share_lists_a_folder(monkeypatch):
+    seen = _mock(monkeypatch, {"exit_code": 0, "stdout": "\\\\192.168.2.114\\docs\\Telegram\\taxes\n2025/\n",
+                               "stderr": "", "timed_out": False})
+    out = asyncio.run(_tools(monkeypatch)["list_share"].ainvoke({"folder": "taxes"}))
+    argv = shlex.split(json.loads(seen[0].content)["command"])
+    assert "--list" in argv and argv[argv.index("--dir") + 1] == "Telegram/taxes"
+    assert out.endswith("2025/")
+
+
+def test_share_root_needs_no_dir(monkeypatch):
+    seen = _mock(monkeypatch, {"exit_code": 0, "stdout": "ok\n", "stderr": "", "timed_out": False})
+    tools = _tools(monkeypatch, smb_dir="")
+    asyncio.run(tools["list_share"].ainvoke({}))
+    argv = shlex.split(json.loads(seen[0].content)["command"])
+    assert argv[argv.index("--dir") + 1] == ""
+    assert "\\\\192.168.2.114\\docs." in tools["save_to_share"].description
+
+
 def test_failure_is_reported(monkeypatch):
     _mock(monkeypatch, {"exit_code": 1, "stdout": "", "stderr": "SMB_ERROR: EGRESS_DENIED sandbox 192.168.2.114:445\n",
                         "timed_out": False})
