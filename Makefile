@@ -38,7 +38,7 @@ up: preflight ## Build (if needed) and start the whole stack in the background
 	$(COMPOSE) up -d --build
 
 down: ## Stop and remove containers (keeps volumes / data)
-	$(COMPOSE) --profile qdrant --profile voice --profile tor down
+	$(COMPOSE) --profile qdrant --profile voice --profile parse --profile tor down
 
 build: ## Build images
 	$(COMPOSE) build
@@ -74,6 +74,7 @@ secrets: ## Print fresh random secrets for the *_SECRET / *_TOKEN / *_PASSWORD s
 	@echo "SEARXNG_SECRET=$$(openssl rand -hex 32)"
 	@echo "SANDBOX_TOKEN=$$(openssl rand -hex 32)"
 	@echo "VOICE_TOKEN=$$(openssl rand -hex 32)"
+	@echo "PARSE_TOKEN=$$(openssl rand -hex 32)"
 	@echo "EGRESS_ENFORCER_DB_PASSWORD=$$(openssl rand -hex 32)"
 	@echo "DASHBOARD_TOKEN=$$(openssl rand -hex 32)"
 
@@ -126,4 +127,4 @@ restore: ## Restore a snapshot: make restore BACKUP=backups/<timestamp>
 	./backup.sh restore $(BACKUP)
 
 nuke: ## DESTRUCTIVE: stop and delete containers AND all volumes/data
-	$(COMPOSE) --profile qdrant --profile voice --profile tor down -v
+	$(COMPOSE) --profile qdrant --profile voice --profile parse --profile tor down -v

@@ -167,6 +167,14 @@ class Settings:
     # Telegram voice notes are capped here; longer replies go out as text only.
     voice_max_chars: int = int(os.environ.get("VOICE_MAX_CHARS", "1200"))
 
+    # --- Document parsing (optional `parse` service: Nemotron 3.5 Parse) -------
+    # Empty PARSE_URL = no parse_document tool.
+    parse_url: str = os.environ.get("PARSE_URL", "").rstrip("/")
+    parse_token: str = os.environ.get("PARSE_TOKEN", "")
+    # One call parses up to 50 pages on CPU, so allow a long wait.
+    parse_timeout: float = float(os.environ.get("PARSE_TIMEOUT", "3600"))
+    parse_preview_chars: int = int(os.environ.get("PARSE_PREVIEW_CHARS", "6000"))
+
     # --- Russian conversation practice (/russian) --------------------------------
     russian_at: str = os.environ.get("RUSSIAN_AT", "08:00")
     russian_every_minutes: int = int(os.environ.get("RUSSIAN_EVERY_MINUTES", "1440"))
@@ -230,6 +238,8 @@ class Settings:
 
         if self.voice_url and not self.voice_token:
             missing.append("VOICE_TOKEN (required when VOICE_URL is set)")
+        if self.parse_url and not self.parse_token:
+            missing.append("PARSE_TOKEN (required when PARSE_URL is set)")
 
         if self.memory_backend not in {"pgvector", "qdrant", "inmemory"}:
             raise RuntimeError(

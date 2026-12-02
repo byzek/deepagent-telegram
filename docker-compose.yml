@@ -238,6 +238,32 @@ services:
       retries: 10
 
   # ---------------------------------------------------------------------------
+  # Parse — OPTIONAL document parsing (Nemotron 3.5 Parse, CPU). Only started
+  # with the 'parse' profile. Weights are baked into the image, so it needs no
+  # egress at all. Internal-only, no ports.
+  # ---------------------------------------------------------------------------
+  parse:
+    build: ./parse
+    <<: *restart
+    profiles: ["parse"]
+    environment:
+      PARSE_TOKEN: ${PARSE_TOKEN}
+      PARSE_THREADS: ${PARSE_THREADS:-0}
+      PARSE_DPI: ${PARSE_DPI:-150}
+      PARSE_MAX_PAGES: ${PARSE_MAX_PAGES:-50}
+    networks: [agentnet]
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    mem_limit: ${PARSE_MEM_LIMIT:-8g}
+    cpus: ${PARSE_CPUS:-8.0}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
   # Dashboard — metrics UI + egress approvals (writes need DASHBOARD_TOKEN).
   # Published by `edge`.
   # ---------------------------------------------------------------------------
@@ -341,7 +367,7 @@ services:
       <<: *proxy
       # Internal services are reached directly; everything else (Telegram, the
       # LLM on host.docker.internal, cloud APIs) goes through the enforcer.
-      NO_PROXY: &noproxy localhost,127.0.0.1,postgres,searxng,sandbox,voice,qdrant,dashboard,valkey
+      NO_PROXY: &noproxy localhost,127.0.0.1,postgres,searxng,sandbox,voice,parse,qdrant,dashboard,valkey
       no_proxy: *noproxy
       # Recompute the DB URL here so the app doesn't have to.
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
