@@ -248,7 +248,9 @@ services:
     profiles: ["parse"]
     environment:
       PARSE_TOKEN: ${PARSE_TOKEN}
-      PARSE_THREADS: ${PARSE_THREADS:-0}
+      # Keep equal to PARSE_CPUS: torch otherwise spawns a thread per host core
+      # and gets throttled by the CPU quota.
+      PARSE_THREADS: ${PARSE_THREADS:-8}
       PARSE_DPI: ${PARSE_DPI:-150}
       PARSE_MAX_PAGES: ${PARSE_MAX_PAGES:-50}
     networks: [agentnet]
