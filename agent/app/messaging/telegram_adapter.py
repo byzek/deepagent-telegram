@@ -79,6 +79,8 @@ async def _help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/feedback [+|-] <text> — tell me what was good/wrong (reply to a message to target it; 👍/👎 reactions work too)\n"
         "/reflect on|off|now|log|undo — learn from your feedback\n"
         "/russian on|off|now|stop|status — spoken Russian practice (voice notes)\n"
+        "/egress open [30m|2h|1d|forever]|close|review — open the network sandbox, lock it, "
+        "whitelist what got through (approvers only)\n"
         "Send a voice note any time and I'll answer out loud.\n"
         "/help — this message"
     )
@@ -442,6 +444,26 @@ async def notify_egress_text(app: Application, text: str) -> None:
             log.exception("egress alert DM to %s failed", uid)
 
 
+async def _egress(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    if uid not in settings.egress_approver_ids:
+        await update.message.reply_text("Only egress approvers (EGRESS_APPROVER_IDS) can change egress.")
+        return
+    arg = " ".join(context.args or [])
+    if arg.strip().lower() != "review":
+        await update.message.reply_text(await egress.mode_command(_ctx(context).pool, arg, f"telegram:{uid}"))
+        return
+    rows = await egress.seen(_ctx(context).pool)
+    if not rows:
+        await update.message.reply_text("Nothing let through by open mode is waiting for review.")
+        return
+    for r in rows:
+        await update.message.reply_text(
+            f"Let through while open #{r['id']}: {r['source']} → {r['host']}:{r['port']} "
+            f"({r['attempts']} connection{'s' if r['attempts'] != 1 else ''})",
+            reply_markup=approval_keyboard(r["id"]))
+
+
 async def _on_egress_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     if q.from_user.id not in settings.egress_approver_ids:
@@ -482,6 +504,7 @@ def _build(ctx) -> Application:
     app.add_handler(CommandHandler("deliberate", _on_deliberate))
     app.add_handler(CommandHandler("feedback", _feedback))
     app.add_handler(CommandHandler("reflect", _reflect))
+    app.add_handler(CommandHandler("egress", _egress))
     app.add_handler(MessageReactionHandler(_on_reaction))
     app.add_handler(CallbackQueryHandler(_on_egress_callback, pattern=r"^egress:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _on_message))

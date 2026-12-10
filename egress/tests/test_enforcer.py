@@ -16,14 +16,18 @@ from policy import Rule, parse_feed, parse_rules  # noqa: E402
 
 
 class MemStore:
-    def __init__(self, db_rules=(), pending=0):
+    def __init__(self, db_rules=(), pending=0, open_until=None):
         self.db_rules = list(db_rules)
         self.records: list[tuple] = []
         self.alerts: list[tuple] = []
         self.pending = pending
+        self.open_until = open_until
 
     async def rules(self):
         return self.db_rules
+
+    async def open_until_epoch(self):
+        return self.open_until
 
     async def record(self, source, host, port, status):
         self.records.append((source, host, port, status))
@@ -212,6 +216,45 @@ def test_upload_cap_cuts_first_contact_tunnel():
         assert len(received) <= 1000
         assert any(k == "upload_cap" for k, _ in store.alerts)
         srv.close(); up.close()
+    run(go())
+
+
+def test_open_mode_tunnels_unlisted_hosts_and_logs_them_as_seen():
+    async def go():
+        up, up_port, received = await _echo_server()
+        store = MemStore(open_until=float("inf"))
+        srv, port = await _start(store, StaticPolicy(feed=["paste.test"]), upload_cap=1000)
+        r, w = await _request(port, f"CONNECT new.test:{up_port} HTTP/1.1\r\n\r\n".encode())
+        assert (await r.readline()).startswith(b"HTTP/1.1 200")
+        await r.readline()
+        w.write(b"x" * 5000)
+        await w.drain()
+        assert await r.readexactly(5000) == b"x" * 5000, "open mode doesn't cap uploads"
+        w.close()
+        assert store.records == [("sandbox", "new.test", up_port, "seen")]
+        r, w = await _request(port, b"CONNECT paste.test:443 HTTP/1.1\r\n\r\n")
+        assert (await r.read()).startswith(b"HTTP/1.1 403")
+        srv.close(); up.close()
+    run(go())
+
+
+def test_expired_or_unreadable_open_mode_enforces():
+    async def go():
+        store = MemStore(open_until=enforcer.time.time() - 1)
+        srv, port = await _start(store, StaticPolicy())
+        r, w = await _request(port, b"CONNECT new.test:443 HTTP/1.1\r\n\r\n")
+        assert (await r.read()).startswith(b"HTTP/1.1 403")
+        srv.close()
+
+        class Down(MemStore):
+            async def open_until_epoch(self):
+                raise OSError("db down")
+
+        store = Down()
+        srv, port = await _start(store, StaticPolicy())
+        r, w = await _request(port, b"CONNECT new.test:443 HTTP/1.1\r\n\r\n")
+        assert (await r.read()).startswith(b"HTTP/1.1 403")
+        srv.close()
     run(go())
 
 

@@ -92,6 +92,21 @@ def test_allow_star_host_is_refused():
         raise AssertionError("allow-all rule should be refused")
 
 
+def test_open_mode_allows_unlisted_but_denies_still_win():
+    d = decide("sandbox", "new.example", 22, feed=[], yaml_rules=[], db_rules=[], now=NOW, open_mode=True)
+    assert d.allowed and d.reason == "open_mode" and not d.first_contact
+    assert not d.rule.allow_private
+    feed = parse_feed({"hosts": ["pastebin.com"]})
+    deny = parse_rules({"deny": [{"source": "*", "host": "bad.example"}]})
+    db_deny = [Rule(host="nope.example", source="sandbox", ports=(443,), action="deny", rule_id=1)]
+    for host in ("pastebin.com", "bad.example", "nope.example"):
+        assert not decide("sandbox", host, 443, feed=feed, yaml_rules=deny, db_rules=db_deny,
+                          now=NOW, open_mode=True).allowed, host
+    allow = parse_rules({"allow": [{"source": "sandbox", "host": "pypi.org"}]})
+    assert decide("sandbox", "pypi.org", 443, feed=[], yaml_rules=allow, db_rules=[], now=NOW,
+                  open_mode=True).reason == "policy_allow", "listed hosts aren't logged as open-mode hits"
+
+
 def test_first_contact_window_is_kept_on_db_rules():
     r = Rule(host="h", source="sandbox", ports=(443,), rule_id=1, created_at=NOW - 10)
     d = _d("sandbox", "h", db_rules=[r])

@@ -30,6 +30,8 @@ from collections import Counter
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
+from app.config import settings
+
 log = logging.getLogger(__name__)
 
 DDL = """
@@ -79,6 +81,15 @@ CREATE TABLE IF NOT EXISTS egress_heartbeat (
     boot_id   TEXT NOT NULL,
     ts        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS egress_mode (
+    id         BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+    open       BOOLEAN NOT NULL DEFAULT FALSE,
+    open_until TIMESTAMPTZ,
+    set_by     TEXT NOT NULL,
+    set_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS egress_request_seen_idx
+    ON egress_request (source, host, port) WHERE status = 'seen';
 """
 
 ROLE = "egress_enforcer"
@@ -92,8 +103,9 @@ async def ensure_table(pool) -> None:
 
 def role_sql(password: str) -> str:
     """Create/refresh the enforcer's login role with only what it needs: read
-    rules, log attempts (status 'pending'/'blocked', attempt counters), raise
-    alerts, write its heartbeat. It can't approve or read anything else."""
+    rules and the mode, log attempts (status 'pending'/'blocked'/'seen', attempt
+    counters), raise alerts, write its heartbeat. It can't approve or read
+    anything else."""
     if not _PASSWORD.fullmatch(password):
         raise ValueError("EGRESS_ENFORCER_DB_PASSWORD must be 16+ chars of [A-Za-z0-9_-] (openssl rand -hex 32)")
     return f"""
@@ -104,8 +116,9 @@ DO $$ BEGIN
         ALTER ROLE {ROLE} LOGIN PASSWORD '{password}';
     END IF;
 END $$;
-REVOKE ALL ON egress_request, egress_rule, egress_alert, egress_heartbeat FROM {ROLE};
+REVOKE ALL ON egress_request, egress_rule, egress_alert, egress_heartbeat, egress_mode FROM {ROLE};
 GRANT SELECT (id, source, host, port, action, expires_at, created_at) ON egress_rule TO {ROLE};
+GRANT SELECT (open, open_until) ON egress_mode TO {ROLE};
 GRANT SELECT (id, source, host, port, status, attempts) ON egress_request TO {ROLE};
 GRANT INSERT (source, host, port, status) ON egress_request TO {ROLE};
 GRANT UPDATE (attempts, last_attempt) ON egress_request TO {ROLE};
@@ -335,8 +348,9 @@ _ACTIONS = {"once": ("allow", "approved"), "always": ("allow", "approved"), "den
 
 
 async def decide(pool, request_id: int, action: str, who: str) -> dict | None:
-    """Approve (`once` = 15 minutes, `always`) or `deny` a pending request.
-    Returns the decided request, or None if it was no longer pending."""
+    """Approve (`once` = 15 minutes, `always`) or `deny` a pending request, or
+    one open mode let through ('seen'). Returns the decided request, or None if
+    it was already decided."""
     if action not in _ACTIONS:
         raise ValueError(f"unknown action {action!r}")
     rule_action, status = _ACTIONS[action]
@@ -344,7 +358,7 @@ async def decide(pool, request_id: int, action: str, who: str) -> dict | None:
     async with pool.connection() as conn:
         async with conn.transaction():
             row = await (await conn.execute(
-                "SELECT source, host, port FROM egress_request WHERE id = %s AND status = 'pending'"
+                "SELECT source, host, port FROM egress_request WHERE id = %s AND status IN ('pending', 'seen')"
                 " FOR UPDATE", (request_id,))).fetchone()
             if row is None:
                 return None
@@ -360,6 +374,97 @@ async def decide(pool, request_id: int, action: str, who: str) -> dict | None:
             )
     log.info("egress #%s %s:%s for %s -> %s by %s", request_id, host, port, source, action, who)
     return dict(id=request_id, source=source, host=host, port=port, status=status, action=action)
+
+
+# --- Open mode ------------------------------------------------------------------
+# While open, the enforcer allows anything no deny rule (feed, policy.yaml, an
+# approver) refuses, and logs each new destination as a 'seen' request so it
+# can be promoted to a standing rule later. Private addresses stay closed.
+DEFAULT_OPEN_MINUTES = 60
+_DURATION = re.compile(r"(\d+)\s*([mhd]?)")
+_UNIT_MINUTES = {"": 1, "m": 1, "h": 60, "d": 1440}
+
+
+def parse_duration(text: str) -> int | None:
+    """Minutes for `30m`/`2h`/`1d`/`45` (empty = the default); None = no expiry."""
+    text = (text or "").strip().lower()
+    if not text:
+        return DEFAULT_OPEN_MINUTES
+    if text in ("forever", "indefinitely", "always"):
+        return None
+    m = _DURATION.fullmatch(text)
+    if not m or int(m[1]) <= 0:
+        raise ValueError(f"can't read {text!r} as a duration; try 30m, 2h, 1d or forever")
+    return int(m[1]) * _UNIT_MINUTES[m[2]]
+
+
+async def set_mode(pool, open_: bool, minutes: int | None, who: str, *, now: datetime | None = None) -> None:
+    now = now or datetime.now(timezone.utc)
+    until = now + timedelta(minutes=minutes) if open_ and minutes else None
+    async with pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO egress_mode (id, open, open_until, set_by, set_at) VALUES (TRUE, %s, %s, %s, now())"
+            " ON CONFLICT (id) DO UPDATE SET open = EXCLUDED.open, open_until = EXCLUDED.open_until,"
+            " set_by = EXCLUDED.set_by, set_at = now()", (open_, until, who))
+    log.warning("egress open mode %s by %s", f"ON until {until or 'closed'}" if open_ else "OFF", who)
+
+
+async def get_mode(pool, now: datetime | None = None) -> dict:
+    """`open` is the effective state: an expired window reads as closed."""
+    now = now or datetime.now(timezone.utc)
+    async with pool.connection() as conn:
+        rows = await _fetch(conn, "SELECT open, open_until, set_by, set_at FROM egress_mode", ())
+        (seen_count,) = (await _fetch(conn, "SELECT count(*) FROM egress_request WHERE status = 'seen'",
+                                      ()))[0]
+    if not rows:
+        return dict(open=False, flag=False, until=None, set_by=None, set_at=None, seen=seen_count)
+    flag, until, who, at = rows[0]
+    return dict(open=bool(flag) and (until is None or until > now), flag=bool(flag), until=until,
+                set_by=who, set_at=at, seen=seen_count)
+
+
+async def seen(pool, limit: int = 20) -> list[dict]:
+    async with pool.connection() as conn:
+        rows = await _fetch(conn, "SELECT id, source, host, port, attempts FROM egress_request"
+                                  " WHERE status = 'seen' ORDER BY last_attempt DESC LIMIT %s", (limit,))
+    return [dict(zip(("id", "source", "host", "port", "attempts"), r)) for r in rows]
+
+
+def _seen_line(n: int) -> str:
+    if not n:
+        return "Nothing new has been let through."
+    return (f"{n} new destination{'s' if n != 1 else ''} let through and not yet whitelisted: "
+            "/egress review to allow or deny them (or use the dashboard).")
+
+
+def _when(until: datetime) -> str:
+    tz = settings.scheduler_tz()
+    return f"{until.astimezone(tz):%a %H:%M} ({tz.key})"
+
+
+async def mode_command(pool, arg: str, who: str, *, now: datetime | None = None) -> str:
+    """Handle `/egress [status | open [duration] | close]`."""
+    now = now or datetime.now(timezone.utc)
+    verb, _, rest = (arg or "status").strip().lower().partition(" ")
+    if verb == "open":
+        try:
+            minutes = parse_duration(rest)
+        except ValueError as exc:
+            return f"{exc}."
+        await set_mode(pool, True, minutes, who, now=now)
+    elif verb in ("close", "lock"):
+        await set_mode(pool, False, None, who, now=now)
+        m = await get_mode(pool, now)
+        return f"🔒 Egress is enforcing again (allow-list only). {_seen_line(m['seen'])}"
+    elif verb not in ("", "status"):
+        return "Usage: /egress [status | open [30m|2h|1d|forever] | close | review]"
+    m = await get_mode(pool, now)
+    if not m["open"]:
+        return ("🔒 Egress is enforcing: only allow-listed destinations, everything else asks you first. "
+                f"/egress open [30m|2h|1d|forever] to open it up. {_seen_line(m['seen'])}")
+    until = f"until {_when(m['until'])}" if m["until"] else "until you close it"
+    return (f"🔓 Egress is OPEN {until} (set by {m['set_by']}): anything not explicitly denied gets "
+            f"through, except private addresses. /egress close to lock it. {_seen_line(m['seen'])}")
 
 
 # --- Resume after a late approval -------------------------------------------
@@ -514,6 +619,7 @@ class Notifier:
         self.grace = grace
         self.limit = RateLimit(per_minute, 60)
         self.health = HealthWatch()
+        self.was_open: bool | None = None
 
     async def once(self, now: datetime | None = None) -> None:
         now = now or datetime.now(timezone.utc)
@@ -549,6 +655,11 @@ class Notifier:
             await self.send_text(f"⚠️ egress {a[1]} alert ({a[2]}): {a[3]}")
         for text in self.health.check(beats):
             await self.send_text(text)
+        # Manual closes are answered where they happen; only an expired window is news.
+        mode = await get_mode(self.pool, now)
+        if self.was_open and not mode["open"] and mode["flag"]:
+            await self.send_text(f"🔒 Open mode expired; egress is enforcing again. {_seen_line(mode['seen'])}")
+        self.was_open = mode["open"]
 
         async with self.pool.connection() as conn:
             if sent or digest:

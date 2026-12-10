@@ -91,17 +91,20 @@ class Enforcer:
         self.upload_cap, self.max_pending, self.max_conns = upload_cap, max_pending, max_conns
         self.active: dict[str, int] = defaultdict(int)
         self._db_rules: list[Rule] = []
+        self._open_until: float | None = None
         self._db_at = 0.0
         self._unknown_alerted: dict[str, float] = {}
 
-    async def _rules(self) -> list[Rule]:
+    async def _rules(self) -> tuple[list[Rule], bool]:
         if time.monotonic() - self._db_at > RULE_CACHE_SECONDS:
             try:
                 self._db_rules = await self.store.rules()
+                self._open_until = await self.store.open_until_epoch()
                 self._db_at = time.monotonic()
             except Exception as exc:  # noqa: BLE001 - DB down: keep the last rules, fail closed beyond them
+                self._open_until = None
                 log.warning("rule refresh failed: %s", exc)
-        return self._db_rules
+        return self._db_rules, self._open_until is not None and self._open_until > self.now()
 
     async def _safe(self, coro, default=None):
         try:
@@ -154,11 +157,14 @@ class Enforcer:
         method, host, port, path, headers = parsed
         target = f"{host}:{port}"
         yaml_rules, feed = self.policy.current()
+        db_rules, open_mode = await self._rules()
         d = decide(source, host, port, feed=feed, yaml_rules=yaml_rules,
-                   db_rules=await self._rules(), now=self.now())
+                   db_rules=db_rules, now=self.now(), open_mode=open_mode)
         if not d.allowed:
             await self._deny(writer, source, host, port, d)
             return
+        if d.reason == "open_mode":
+            await self._safe(self.store.record(source, host, port, "seen"))
 
         ips = await self._safe(self.resolve(host), [])
         ok, why = self.guard(ips, d.rule.allow_private)
@@ -298,10 +304,20 @@ class PgStore:
                      expires_at=float(e) if e is not None else None, created_at=float(c))
                 for i, s, h, p, a, e, c in rows]
 
+    async def open_until_epoch(self) -> float | None:
+        """When open mode ends (inf = until switched off), or None if enforcing."""
+        row = await self._query("SELECT open, extract(epoch FROM open_until) FROM egress_mode",
+                                fetch="one")
+        if not row or not row[0]:
+            return None
+        return float(row[1]) if row[1] is not None else float("inf")
+
     async def record(self, source, host, port, status) -> int | None:
+        # 'seen' rows (let through by open mode) have their own unique index.
+        open_statuses = "status = 'seen'" if status == "seen" else "status IN ('pending','blocked')"
         row = await self._query(
             "INSERT INTO egress_request (source, host, port, status) VALUES (%s,%s,%s,%s)"
-            " ON CONFLICT (source, host, port) WHERE status IN ('pending','blocked')"
+            f" ON CONFLICT (source, host, port) WHERE {open_statuses}"
             " DO UPDATE SET attempts = egress_request.attempts + 1, last_attempt = now()"
             " RETURNING id", (source, host, port, status), fetch="one")
         return row[0] if row else None

@@ -99,6 +99,57 @@ def test_callback_on_decided_request(monkeypatch):
     assert "already decided" in q.edits[0]
 
 
+def _cmd_update(uid, replies):
+    async def reply_text(text, reply_markup=None):
+        replies.append((text, reply_markup))
+
+    return SimpleNamespace(effective_user=SimpleNamespace(id=uid),
+                           message=SimpleNamespace(reply_text=reply_text))
+
+
+def test_egress_command_is_for_approvers_and_toggles_mode(monkeypatch):
+    _settings(monkeypatch, egress_approver_ids=frozenset({1}))
+    calls = []
+
+    async def mode_command(pool, arg, who):
+        calls.append((pool, arg, who))
+        return "🔓 open"
+
+    monkeypatch.setattr(egress, "mode_command", mode_command)
+    replies = []
+    ctx = _ctx()
+    ctx.args = ["open", "2h"]
+    asyncio.run(tg._egress(_cmd_update(2, replies), ctx))
+    assert calls == [] and "approver" in replies[0][0].lower()
+    replies.clear()
+    asyncio.run(tg._egress(_cmd_update(1, replies), ctx))
+    assert calls == [("P", "open 2h", "telegram:1")] and replies == [("🔓 open", None)]
+
+
+def test_egress_review_sends_seen_hosts_with_buttons(monkeypatch):
+    _settings(monkeypatch, egress_approver_ids=frozenset({1}))
+
+    async def seen(pool, limit=20):
+        return [dict(id=4, source="sandbox", host="crates.io", port=443, attempts=3)]
+
+    monkeypatch.setattr(egress, "seen", seen)
+    replies = []
+    ctx = _ctx()
+    ctx.args = ["review"]
+    asyncio.run(tg._egress(_cmd_update(1, replies), ctx))
+    [(text, kb)] = replies
+    assert "crates.io:443" in text and "#4" in text
+    assert [b.callback_data for b in kb.inline_keyboard[0]][1] == "egress:4:always"
+
+    async def none(pool, limit=20):
+        return []
+
+    monkeypatch.setattr(egress, "seen", none)
+    replies.clear()
+    asyncio.run(tg._egress(_cmd_update(1, replies), ctx))
+    assert "nothing" in replies[0][0].lower()
+
+
 def test_voice_failure_from_blocked_model_download_goes_to_the_agent(monkeypatch):
     _settings(monkeypatch, allowed_telegram_user_ids=frozenset({1}), voice_url="http://voice:8000")
     monkeypatch.setattr(tg.voice, "enabled", lambda: True)

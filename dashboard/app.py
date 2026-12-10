@@ -19,7 +19,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import yaml
 
 DATABASE_URL = os.environ["DATABASE_URL"]
@@ -269,18 +269,23 @@ async def egress():
                               " FROM egress_heartbeat")
     alerts = await _safe_rows("SELECT component, kind, detail, ts FROM egress_alert"
                               " ORDER BY id DESC LIMIT 20")
-    for r in [*pending, *rules, *alerts]:
+    mode = await _safe_rows("SELECT open_until, set_by, set_at,"
+                            " (open AND (open_until IS NULL OR open_until > now())) AS active FROM egress_mode")
+    seen = await _safe_rows(f"SELECT {cols} FROM egress_request WHERE status = 'seen'"
+                            " ORDER BY last_attempt DESC LIMIT 200")
+    for r in [*pending, *rules, *alerts, *mode, *seen]:
         for k, v in r.items():
             if isinstance(v, datetime):
                 r[k] = v.isoformat()
     return JSONResponse({"pending": pending, "rules": rules, "policy_rules": _policy_rules(),
+                         "mode": mode[0] if mode else {"active": False}, "seen": seen,
                          "health": [{**h, "age": float(h["age"])} for h in health],
                          "alerts": alerts, "can_decide": bool(DASHBOARD_TOKEN)})
 
 
 @app.get("/api/egress/history")
 async def egress_history(
-    status: Literal["pending", "blocked", "approved", "denied"] | None = None,
+    status: Literal["pending", "blocked", "approved", "denied", "seen"] | None = None,
     source: str | None = Query(None, max_length=64),
     q: str | None = Query(None, max_length=200),
     limit: int = Query(50, ge=1, le=500),
@@ -337,11 +342,12 @@ async def egress_decide(request_id: int, body: Decision,
     expires = datetime.now(timezone.utc) + _ONCE if body.action == "once" else None
     async with _pool.connection() as conn:
         async with conn.transaction():
-            # Pending, or decided earlier whose rule has since expired/been revoked.
-            # 'blocked' is a hard policy deny that DB rules can't override.
+            # Pending, let through by open mode ('seen'), or decided earlier whose rule
+            # has since expired/been revoked. 'blocked' is a hard policy deny that DB
+            # rules can't override.
             row = await (await conn.execute(
                 "SELECT source, host, port FROM egress_request q WHERE id = %s"
-                " AND status IN ('pending', 'approved', 'denied') AND NOT EXISTS ("
+                " AND status IN ('pending', 'approved', 'denied', 'seen') AND NOT EXISTS ("
                 "  SELECT 1 FROM egress_rule r WHERE r.request_id = q.id"
                 "  AND (r.expires_at IS NULL OR r.expires_at > now()))"
                 " FOR UPDATE", (request_id,))).fetchone()
@@ -357,6 +363,30 @@ async def egress_decide(request_id: int, body: Decision,
                 (status, "dashboard", request_id),
             )
     return JSONResponse({"id": request_id, "status": status, "action": body.action})
+
+
+class Mode(BaseModel):
+    open: bool
+    minutes: int | None = Field(None, ge=1)
+
+
+@app.post("/api/egress/mode")
+async def egress_mode(body: Mode, x_dashboard_token: str | None = Header(default=None)):
+    """Open mode: the enforcer allows anything not explicitly denied (and not a
+    private address), logging new destinations as 'seen'. No minutes = until closed."""
+    _require_token(x_dashboard_token)
+    until = datetime.now(timezone.utc) + timedelta(minutes=body.minutes) if body.open and body.minutes else None
+    detail = (f"open mode turned ON from the dashboard, until {until:%Y-%m-%d %H:%M} UTC" if until
+              else "open mode turned ON from the dashboard, until someone closes it" if body.open
+              else "open mode turned off from the dashboard; enforcing again")
+    async with _pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO egress_mode (id, open, open_until, set_by, set_at) VALUES (TRUE, %s, %s, %s, now())"
+            " ON CONFLICT (id) DO UPDATE SET open = EXCLUDED.open, open_until = EXCLUDED.open_until,"
+            " set_by = EXCLUDED.set_by, set_at = now()", (body.open, until, "dashboard"))
+        await conn.execute("INSERT INTO egress_alert (component, kind, detail) VALUES ('dashboard', 'open_mode', %s)",
+                           (detail,))
+    return JSONResponse({"open": body.open, "open_until": until.isoformat() if until else None})
 
 
 @app.post("/api/egress/rules/{rule_id}/revoke")
@@ -478,6 +508,18 @@ _HTML = """<!doctype html>
   </div>
 
   <div class="panel full">
+    <h2>Sandbox mode</h2>
+    <p class="hint">Enforcing: only allow-listed destinations get out; anything else asks first. Open: anything not explicitly denied gets out (private addresses stay closed), and each new destination is listed below so you can whitelist it. Also <code>/egress</code> in Telegram.</p>
+    <div class="lock" id="eg_mode"></div>
+  </div>
+
+  <div class="panel full" id="eg_seen_panel" hidden>
+    <h2>Let through while open</h2>
+    <p class="hint">Not on any allow-list yet. Allow always to keep it working once you lock again; Deny blocks it even in open mode.</p>
+    <table id="eg_seen" class="eg"></table>
+  </div>
+
+  <div class="panel full">
     <h2>Waiting for a decision</h2>
     <p class="hint">Blocked connections the agent or a service tried. They also go to Telegram; decide in either place.</p>
     <table id="eg_pending" class="eg"></table>
@@ -500,7 +542,7 @@ _HTML = """<!doctype html>
   <div class="panel full" id="eg_history">
     <h2>History <span class="mut">every request, justification and decision</span></h2>
     <div class="lg" style="margin:0 0 10px">
-      <select id="eh_status"><option value="">any status</option><option>approved</option><option>denied</option><option>pending</option><option>blocked</option></select>
+      <select id="eh_status"><option value="">any status</option><option>approved</option><option>denied</option><option>pending</option><option>blocked</option><option>seen</option></select>
       <select id="eh_source"><option value="">any source</option><option>sandbox</option><option>agent</option><option>searxng</option><option>voice</option></select>
       <input id="eh_q" size="32" placeholder="search host, justification, message">
       <span class="pager"><button id="eh_prev">‹ newer</button> <span id="eh_page"></span> <button id="eh_next">older ›</button></span>
@@ -795,11 +837,33 @@ function egProv(r){
   if(p.trigger)out.push('<span class="mut">trigger:</span> <code>'+esc(p.trigger)+'</code>');
   return out.join('<br>');
 }
+const MODE_OPEN=[[60,'Open 1 h'],[480,'Open 8 h'],['','Open until closed']];
+function renderMode(m){
+  const el=document.getElementById('eg_mode'), dis=unlocked?'':'disabled title="Unlock above first"';
+  el.innerHTML=(m.active
+      ?'<span class="pill denied">open</span><span class="mut">'+(m.open_until?'until '+new Date(m.open_until).toLocaleString():'until someone locks it')+' · set by '+esc(m.set_by)+'</span>'
+        +`<button class="ok" data-mode="close" ${dis}>Lock now</button>`
+      :'<span class="pill approved">enforcing</span>')
+    +MODE_OPEN.map(([n,l])=>`<button class="bad" data-mode="${n}" ${dis}>${l}</button>`).join('');
+  el.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{
+    const v=b.dataset.mode;
+    if(v==='close')return egPost('/api/egress/mode',{open:false});
+    if(!v&&!confirm('Open egress with no expiry? It stays open until someone locks it.'))return;
+    egPost('/api/egress/mode',{open:true,minutes:v?+v:null});
+  });
+}
 async function refreshEgress(){
   try{
     const d=await (await fetch('/api/egress')).json();
     if(canDecide!==d.can_decide){canDecide=d.can_decide;renderLock();}
-    document.getElementById('eg_health').innerHTML=d.health.map(h=>`${esc(h.component)} ${h.age<120?pill('up'):pill('down')}`).join(' ')||'enforcer '+pill('down');
+    document.getElementById('eg_health').innerHTML=(d.health.map(h=>`${esc(h.component)} ${h.age<120?pill('up'):pill('down')}`).join(' ')||'enforcer '+pill('down'))
+      +(d.mode.active?' <span class="pill denied">egress open</span>':'');
+    renderMode(d.mode);
+    document.getElementById('eg_seen_panel').hidden=!d.seen.length;
+    const seen=document.getElementById('eg_seen');
+    seen.innerHTML='<tr><th>#</th><th class="l">connection</th><th>connections</th><th>last</th><th></th></tr>'
+      +d.seen.map(r=>`<tr><td>${r.id}</td><td class="l">${dest(r)}</td><td>${r.attempts}</td><td>${ago(r.last_attempt)}</td><td>${decideBtns(r.id)}</td></tr>`).join('');
+    wire(seen);
     document.getElementById('eg_badge').textContent=d.pending.length||'';
     const pend=document.getElementById('eg_pending');
     pend.innerHTML='<tr><th>#</th><th class="l">connection</th><th class="l">why</th><th>tries</th><th>last</th><th></th></tr>'

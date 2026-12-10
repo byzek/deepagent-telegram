@@ -9,7 +9,8 @@ checked in this order (the first match decides):
 3. deny rules an approver created (DB) — hard until revoked;
 4. `allow:` rules in policy.yaml;
 5. allow rules an approver created (DB), `once` until they expire;
-6. otherwise deny, and the attempt becomes a pending request a human can approve.
+6. open mode (an approver switched it on, usually with an expiry): allow;
+7. otherwise deny, and the attempt becomes a pending request a human can approve.
 """
 from __future__ import annotations
 
@@ -86,7 +87,7 @@ def parse_feed(data: dict | None) -> list[Rule]:
 
 
 def decide(source: str, host: str, port: int, *, feed: list[Rule], yaml_rules: list[Rule],
-           db_rules: list[Rule], now: float) -> Decision:
+           db_rules: list[Rule], now: float, open_mode: bool = False) -> Decision:
     hit = lambda rules, action: next(  # noqa: E731
         (r for r in rules if r.action == action and _matches(r, source, host, port, now)), None)
     if r := hit(feed, "deny"):
@@ -100,6 +101,8 @@ def decide(source: str, host: str, port: int, *, feed: list[Rule], yaml_rules: l
     if r := hit(db_rules, "allow"):
         recent = r.created_at is not None and now - r.created_at < FIRST_CONTACT_SECONDS
         return Decision(True, "approved", rule=r, first_contact=recent)
+    if open_mode:
+        return Decision(True, "open_mode", rule=Rule(host=host, source=source, ports=(port,)))
     return Decision(False, "no_rule", approvable=True)
 
 

@@ -91,9 +91,22 @@ class FakeConn:
             return Cur([])
         if s.startswith("SELECT status FROM egress_request"):
             return Cur([(r[params[0]]["status"],)])
-        if s.startswith("SELECT source, host, port FROM egress_request WHERE id = %s AND status = 'pending'"):
+        if s.startswith("SELECT source, host, port FROM egress_request WHERE id = %s AND status IN ('pending', 'seen')"):
             x = r.get(params[0])
-            return Cur([(x["source"], x["host"], x["port"])] if x and x["status"] == "pending" else [])
+            return Cur([(x["source"], x["host"], x["port"])] if x and x["status"] in ("pending", "seen")
+                       else [])
+        if s.startswith("INSERT INTO egress_mode"):
+            self.mode = dict(zip(("open", "open_until", "set_by"), params), set_at=T0)
+            return Cur([])
+        if s.startswith("SELECT open, open_until, set_by, set_at FROM egress_mode"):
+            m = getattr(self, "mode", None)
+            return Cur([(m["open"], m["open_until"], m["set_by"], m["set_at"])] if m else [])
+        if s.startswith("SELECT count(*) FROM egress_request WHERE status = 'seen'"):
+            return Cur([(sum(x["status"] == "seen" for x in r.values()),)])
+        if s.startswith("SELECT id, source, host, port, attempts FROM egress_request WHERE status = 'seen'"):
+            rows = sorted((x for x in r.values() if x["status"] == "seen"), key=lambda x: -x["id"])
+            return Cur([(x["id"], x["source"], x["host"], x["port"], x["attempts"])
+                        for x in rows[:params[0]]])
         if s.startswith("INSERT INTO egress_rule"):
             src, host, port, action, expires, who, rid = params
             self.rules.append(dict(source=src, host=host, port=port, action=action, expires_at=expires,
@@ -410,6 +423,75 @@ def test_decide_creates_rules():
         pass
     else:
         raise AssertionError("unknown action accepted")
+
+
+def test_decide_promotes_hosts_seen_in_open_mode():
+    pool = FakePool()
+    rid = pool.conn.add("sandbox", "crates.io", status="seen")
+    assert asyncio.run(egress.decide(pool, rid, "always", "telegram:1"))["status"] == "approved"
+    assert pool.conn.rules[0]["host"] == "crates.io" and pool.conn.rules[0]["expires_at"] is None
+
+
+def test_parse_duration():
+    assert egress.parse_duration("") == 60
+    assert egress.parse_duration("45") == 45
+    assert egress.parse_duration("30m") == 30
+    assert egress.parse_duration("2h") == 120
+    assert egress.parse_duration("1d") == 1440
+    assert egress.parse_duration("forever") is None
+    for bad in ("0", "-5m", "soon", "2w"):
+        try:
+            egress.parse_duration(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad!r}")
+
+
+def test_mode_command_opens_closes_and_reports():
+    pool = FakePool()
+    now = T0
+    run = lambda arg: asyncio.run(egress.mode_command(pool, arg, "telegram:1", now=now))  # noqa: E731
+    assert "enforcing" in run("").lower()
+    out = run("open 2h")
+    assert "open" in out.lower() and pool.conn.mode["open"] is True
+    assert pool.conn.mode["open_until"] == T0 + timedelta(hours=2)
+    assert pool.conn.mode["set_by"] == "telegram:1"
+    pool.conn.add("sandbox", "crates.io", status="seen")
+    out = run("status")
+    assert "open" in out.lower() and "1 new destination" in out
+    run("open forever")
+    assert pool.conn.mode["open"] is True and pool.conn.mode["open_until"] is None
+    assert "until you close" in run("").lower()
+    out = run("close")
+    assert pool.conn.mode["open"] is False and "/egress review" in out
+    assert "open 3 weeks" not in run("open 3 weeks") and pool.conn.mode["open"] is False
+    now = T0 + timedelta(hours=3)
+    run("open 2h")
+    now = T0 + timedelta(hours=6)
+    assert "enforcing" in run("").lower(), "an expired window reads as enforcing"
+
+
+def test_notifier_announces_when_open_mode_ends():
+    pool = FakePool()
+    texts = []
+
+    async def send_text(t):
+        texts.append(t)
+
+    async def send_request(req):
+        pass
+
+    n = egress.Notifier(pool, send_request, send_text)
+    asyncio.run(n.once(T0))
+    asyncio.run(egress.set_mode(pool, True, 60, "dashboard", now=T0))
+    pool.conn.add("sandbox", "crates.io", status="seen")
+    asyncio.run(n.once(T0 + timedelta(minutes=1)))
+    assert texts == []
+    asyncio.run(n.once(T0 + timedelta(minutes=61)))
+    [t] = texts
+    assert "enforcing" in t.lower() and "1 new destination" in t and "/egress review" in t
+    asyncio.run(n.once(T0 + timedelta(minutes=62)))
+    assert len(texts) == 1
 
 
 def test_format_request_puts_untrusted_flag_first():

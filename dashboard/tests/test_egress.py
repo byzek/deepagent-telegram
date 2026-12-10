@@ -34,7 +34,8 @@ class Conn:
     def __init__(self):
         self.requests = {7: dict(source="sandbox", host="pypi.org", port=443, status="pending"),
                          8: dict(source="searxng", host="cse.google.com", port=443, status="approved"),
-                         9: dict(source="voice", host="tracker.example", port=443, status="blocked")}
+                         9: dict(source="voice", host="tracker.example", port=443, status="blocked"),
+                         10: dict(source="sandbox", host="crates.io", port=443, status="seen")}
         self.active = set()  # request ids with an unexpired rule
         self.sql: list[tuple[str, tuple]] = []
 
@@ -51,8 +52,8 @@ class Conn:
         self.sql.append((s, params))
         if s.startswith("SELECT source, host, port FROM egress_request"):
             r = self.requests.get(params[0])
-            ok = (r and r["status"] in ("pending", "approved", "denied")
-                  and "NOT EXISTS" in s and params[0] not in self.active)
+            ok = (r and r["status"] in ("pending", "approved", "denied", "seen")
+                  and "'seen'" in s and "NOT EXISTS" in s and params[0] not in self.active)
             return Cur([r] if ok else [])
         if s.startswith("INSERT INTO egress_rule"):
             self.active.add(params[6])
@@ -197,6 +198,47 @@ def test_history_tells_revocable_denies_from_hard_blocks():
     [sel] = [s for s, _ in conn.sql if "FROM egress_request" in s and "LIMIT" in s]
     assert "AS denied_by_rule" in sel and "d.action = 'deny'" in sel
     assert "revoke it above" in dash._HTML and "deny feed" in dash._HTML
+
+
+def test_hosts_seen_in_open_mode_can_be_whitelisted():
+    c, conn = _client()
+    r = c.post("/api/egress/10/decide", json={"action": "always"},
+               headers={"X-Dashboard-Token": "s3cret-token-value"})
+    assert r.status_code == 200 and conn.requests[10]["status"] == "approved"
+    assert c.get("/api/egress/history", params={"status": "seen"}).status_code == 200
+
+
+def test_mode_toggle_requires_token_and_alerts_approvers():
+    c, conn = _client()
+    assert c.post("/api/egress/mode", json={"open": True, "minutes": 60}).status_code == 401
+    assert not [s for s, _ in conn.sql if "egress_mode" in s]
+    h = {"X-Dashboard-Token": "s3cret-token-value"}
+    before = datetime.now(timezone.utc)
+    r = c.post("/api/egress/mode", json={"open": True, "minutes": 60}, headers=h)
+    assert r.status_code == 200
+    [(ins, p)] = [(s, p) for s, p in conn.sql if s.startswith("INSERT INTO egress_mode")]
+    assert p[0] is True and p[2] == "dashboard" and "ON CONFLICT (id)" in ins
+    assert before.timestamp() + 3590 < p[1].timestamp() < before.timestamp() + 3610
+    [(_, alert)] = [(s, p) for s, p in conn.sql if s.startswith("INSERT INTO egress_alert")]
+    assert "open" in alert[0].lower()
+
+    conn.sql.clear()
+    assert c.post("/api/egress/mode", json={"open": True}, headers=h).status_code == 200
+    [p] = [p for s, p in conn.sql if s.startswith("INSERT INTO egress_mode")]
+    assert p[:2] == (True, None)
+    conn.sql.clear()
+    assert c.post("/api/egress/mode", json={"open": False, "minutes": 60}, headers=h).status_code == 200
+    [p] = [p for s, p in conn.sql if s.startswith("INSERT INTO egress_mode")]
+    assert p[:2] == (False, None)
+    assert c.post("/api/egress/mode", json={"open": True, "minutes": 0}, headers=h).status_code == 422
+
+
+def test_listing_includes_mode_and_seen():
+    c, conn = _client()
+    d = c.get("/api/egress").json()
+    assert d["mode"] == {"active": False} and d["seen"] == []
+    assert any("FROM egress_mode" in s for s, _ in conn.sql)
+    assert any("status = 'seen'" in s for s, _ in conn.sql)
 
 
 def test_history_rejects_bad_filters():
