@@ -22,6 +22,7 @@ enforcer connects as `egress_enforcer`, which can log attempts but not decide.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
@@ -208,12 +209,27 @@ async def blocked_since(pool, since: datetime, sources) -> list[dict]:
     return [_row(r) for r in rows]
 
 
+LAN_HINT = ("Approvals and open mode never reach private/LAN addresses; only an allow_private "
+            "rule in egress/rules/policy.yaml on the server can. Tell the user that.")
+
+
+def is_lan(host: str) -> bool:
+    """A private/loopback/link-local IP literal (the enforcer never opens these from approvals)."""
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return not ip.is_global
+
+
 def blocked_note(rows: list[dict], context: str | None = None) -> str:
     lines = []
     where = f" while {context}" if context else ""
     for r in rows:
         dest = f"{r['source']} {r['host']}:{r['port']} (request #{r['id']})"
-        if r["status"] == "blocked":
+        if is_lan(r["host"]):
+            lines.append(f"[egress] BLOCKED {dest}{where}: LAN address. {LAN_HINT} Don't retry it.")
+        elif r["status"] == "blocked":
             lines.append(f"[egress] BLOCKED {dest}{where}: blocked by policy, cannot be approved. "
                          "Don't retry it or try another route; tell the user if the task needs it.")
         else:
@@ -286,6 +302,8 @@ async def request_access(pool, justification: str, request_id: int | None = None
             req = _row(rows[0])
         elif host:
             host = host.strip().lower()
+            if is_lan(host):
+                return f"DENIED: {host}:{port} is a LAN address. {LAN_HINT}"
             rules = await _fetch(conn, "SELECT action FROM egress_rule WHERE source = %s AND host = %s"
                                        " AND port = %s AND (expires_at IS NULL OR expires_at > now())",
                                  (source, host, port))
@@ -307,6 +325,8 @@ async def request_access(pool, justification: str, request_id: int | None = None
             return "REJECTED: pass the request_id from the [egress] note, or a host to ask ahead of time"
 
         dest = f"{req['host']}:{req['port']}"
+        if is_lan(req["host"]):
+            return f"DENIED: {dest} is a LAN address. {LAN_HINT}"
         if req["status"] == "blocked":
             return f"DENIED: {dest} is blocked by policy and cannot be approved. Tell the user."
         if req["status"] != "pending":

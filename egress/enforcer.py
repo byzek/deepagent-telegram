@@ -29,6 +29,8 @@ CONNECT_TIMEOUT = 15
 IDLE_TIMEOUT = 300
 RULE_CACHE_SECONDS = 3
 SOURCE_REFRESH_SECONDS = 5
+LAN_HINT = ("Approvals and open mode never reach private/LAN addresses; only an allow_private "
+            "rule in egress/rules/policy.yaml on the server can. Tell the user.")
 _STATUS = {400: "Bad Request", 403: "Forbidden", 429: "Too Many Requests", 502: "Bad Gateway"}
 
 
@@ -163,15 +165,18 @@ class Enforcer:
         if not d.allowed:
             await self._deny(writer, source, host, port, d)
             return
-        if d.reason == "open_mode":
-            await self._safe(self.store.record(source, host, port, "seen"))
 
         ips = await self._safe(self.resolve(host), [])
         ok, why = self.guard(ips, d.rule.allow_private)
         if not ok:
             log.info("deny %s %s: %s", source, target, why)
-            await self._reply(writer, 403, f"EGRESS_DENIED {source} {target}: {why}")
+            rid = await self._safe(self.store.record(source, host, port, "blocked")) if ips else None
+            hint = f" {LAN_HINT}" if "private address" in why else ""
+            await self._reply(writer, 403, f"EGRESS_DENIED {source} {target}"
+                                           f"{f' request=#{rid}' if rid else ''}: {why}.{hint}")
             return
+        if d.reason == "open_mode":
+            await self._safe(self.store.record(source, host, port, "seen"))
         try:
             up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ips[0], port), CONNECT_TIMEOUT)
         except (OSError, asyncio.TimeoutError) as exc:
@@ -198,7 +203,8 @@ class Enforcer:
                     "Justify it with request_network_access; a human decides.")
         else:
             rid = await self._safe(self.store.record(source, host, port, "blocked"))
-            body = f"EGRESS_DENIED {source} {target} request=#{rid or '?'}: {d.reason}, cannot be approved."
+            hint = f" {LAN_HINT}" if d.reason == "private_address" else ""
+            body = f"EGRESS_DENIED {source} {target} request=#{rid or '?'}: {d.reason}, cannot be approved.{hint}"
         await self._reply(writer, 403, body)
 
     async def _relay(self, source, target, reader, writer, up_r, up_w, cap: int | None) -> None:

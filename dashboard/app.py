@@ -889,7 +889,7 @@ const EH_LIMIT=50; let ehOffset=0;
 function ehDecision(r){
   if(r.status==='blocked')return r.denied_by_rule
     ?'<span class="mut">denied by an approver (revoke it above)</span>'
-    :'<span class="mut">hard-blocked by the deny feed or a policy.yaml deny; no approval can lift it</span>';
+    :'<span class="mut">hard-blocked by the deny feed, a policy.yaml deny, or because it&rsquo;s a LAN address (only an allow_private rule in policy.yaml opens those); no approval can lift it</span>';
   if(r.status==='pending')return decideBtns(r.id);
   let s='<span class="mut">'+esc(r.decided_by||'')+(r.decided_at?' · '+new Date(r.decided_at).toLocaleString():'')+'</span>';
   if(r.rule_action)s+='<br>'+pill(r.rule_action)+' '+(r.rule_expires_at?'until '+new Date(r.rule_expires_at).toLocaleString():'always')+(r.rule_active?'':' <span class="mut">(expired)</span>');

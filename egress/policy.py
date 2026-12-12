@@ -8,9 +8,13 @@ checked in this order (the first match decides):
 2. `deny:` rules in policy.yaml — hard;
 3. deny rules an approver created (DB) — hard until revoked;
 4. `allow:` rules in policy.yaml;
-5. allow rules an approver created (DB), `once` until they expire;
-6. open mode (an approver switched it on, usually with an expiry): allow;
-7. otherwise deny, and the attempt becomes a pending request a human can approve.
+5. a private/LAN address literal — hard, only a YAML `allow_private` rule (step 4)
+   opens one;
+6. allow rules an approver created (DB), `once` until they expire;
+7. open mode (an approver switched it on, usually with an expiry): allow;
+8. otherwise deny, and the attempt becomes a pending request a human can approve.
+
+Names that resolve to private addresses are caught later by `target_allowed`.
 """
 from __future__ import annotations
 
@@ -98,12 +102,23 @@ def decide(source: str, host: str, port: int, *, feed: list[Rule], yaml_rules: l
         return Decision(False, "denied_by_approver", rule=r)
     if r := hit(yaml_rules, "allow"):
         return Decision(True, "policy_allow", rule=r)
+    if is_private_literal(host):
+        return Decision(False, "private_address")
     if r := hit(db_rules, "allow"):
         recent = r.created_at is not None and now - r.created_at < FIRST_CONTACT_SECONDS
         return Decision(True, "approved", rule=r, first_contact=recent)
     if open_mode:
         return Decision(True, "open_mode", rule=Rule(host=host, source=source, ports=(port,)))
     return Decision(False, "no_rule", approvable=True)
+
+
+def is_private_literal(host: str) -> bool:
+    """An IP literal that `target_allowed` would refuse without allow_private."""
+    try:
+        ipaddress.ip_address(_norm(host).strip("[]"))
+    except ValueError:
+        return False
+    return not target_allowed([_norm(host).strip("[]")], allow_private=False)[0]
 
 
 def target_allowed(ips: list[str], allow_private: bool) -> tuple[bool, str]:

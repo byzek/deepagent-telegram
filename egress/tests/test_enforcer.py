@@ -238,6 +238,29 @@ def test_open_mode_tunnels_unlisted_hosts_and_logs_them_as_seen():
     run(go())
 
 
+def test_open_mode_never_reaches_the_lan_and_says_how_to_allow_it():
+    async def go():
+        store = MemStore(open_until=float("inf"))
+        srv, port = await _start(store, StaticPolicy())
+        r, w = await _request(port, b"CONNECT 192.168.2.1:443 HTTP/1.1\r\n\r\n")
+        resp = await r.read()
+        assert resp.startswith(b"HTTP/1.1 403") and b"allow_private" in resp and b"policy.yaml" in resp
+        assert store.records == [("sandbox", "192.168.2.1", 443, "blocked")]
+        srv.close()
+
+        # A name that resolves to the LAN is caught by the guard: blocked, not 'seen'.
+        store = MemStore(open_until=float("inf"))
+        enf = enforcer.Enforcer(policy=StaticPolicy(), store=store, source_of=lambda ip: "sandbox",
+                                resolve=lambda host: asyncio.sleep(0, ["192.168.2.1"]))
+        srv = await asyncio.start_server(enf.handle, "127.0.0.1", 0)
+        r, w = await _request(srv.sockets[0].getsockname()[1], b"CONNECT udm.lan:443 HTTP/1.1\r\n\r\n")
+        resp = await r.read()
+        assert resp.startswith(b"HTTP/1.1 403") and b"allow_private" in resp
+        assert store.records == [("sandbox", "udm.lan", 443, "blocked")]
+        srv.close()
+    run(go())
+
+
 def test_expired_or_unreadable_open_mode_enforces():
     async def go():
         store = MemStore(open_until=enforcer.time.time() - 1)

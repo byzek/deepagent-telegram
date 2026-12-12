@@ -107,6 +107,19 @@ def test_open_mode_allows_unlisted_but_denies_still_win():
                   open_mode=True).reason == "policy_allow", "listed hosts aren't logged as open-mode hits"
 
 
+def test_private_literals_need_a_yaml_rule_not_approvals_or_open_mode():
+    approved = [Rule(host="192.168.2.1", source="sandbox", ports=(443,), rule_id=5)]
+    for kw in ({"db_rules": approved}, {"open_mode": True}, {}):
+        d = decide("sandbox", "192.168.2.1", 443, feed=[], yaml_rules=[], now=NOW,
+                   **{"db_rules": [], **kw})
+        assert not d.allowed and not d.approvable and d.reason == "private_address", kw
+    assert decide("sandbox", "[fd00::1]", 443, feed=[], yaml_rules=[], db_rules=[], now=NOW,
+                  open_mode=True).reason == "private_address"
+    yaml_lan = parse_rules({"allow": [{"source": "sandbox", "host": "192.168.2.1", "allow_private": True}]})
+    assert _d("sandbox", "192.168.2.1", yaml_rules=yaml_lan).allowed
+    assert _d("sandbox", "8.8.8.8", db_rules=[Rule(host="8.8.8.8", source="sandbox", ports=(443,))]).allowed
+
+
 def test_first_contact_window_is_kept_on_db_rules():
     r = Rule(host="h", source="sandbox", ports=(443,), rule_id=1, created_at=NOW - 10)
     d = _d("sandbox", "h", db_rules=[r])

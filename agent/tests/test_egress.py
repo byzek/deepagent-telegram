@@ -183,7 +183,23 @@ def test_blocked_note_names_each_request_and_the_tool():
     assert "request_network_access(request_id=3" in note
     assert "pastebin.com:443 (request #4)" in note and "cannot be approved" in note
     assert egress.blocked_note([]) == ""
+    lan = egress.blocked_note([dict(id=5, source="sandbox", host="192.168.2.1", port=443, status="blocked")])
+    assert "allow_private" in lan and "policy.yaml" in lan
     assert 'while searching "cats"' in egress.blocked_note(rows[:1], context='searching "cats"')
+
+
+def test_request_access_never_claims_a_lan_address_is_open():
+    pool = FakePool()
+    pool.conn.rules.append(dict(source="sandbox", host="192.168.2.1", port=443, action="allow"))
+    for kw in ({"host": "192.168.2.1"},
+               {"request_id": pool.conn.add("sandbox", "192.168.2.35")}):
+        out = asyncio.run(egress.request_access(pool, "Rerun the PQC scan of the UDM for the user",
+                                                wait_seconds=0.03, poll=0.01, **kw))
+        assert out.startswith("DENIED") and "allow_private" in out, out
+    assert "8.8.8.8" not in str(pool.conn.updates)
+    out = asyncio.run(egress.request_access(pool, "Check the public resolver for the user",
+                                            host="8.8.8.8", wait_seconds=0.03, poll=0.01))
+    assert out.startswith("PENDING")
 
 
 def test_untrusted_command_heuristic():
