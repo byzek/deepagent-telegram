@@ -39,6 +39,8 @@ allow:
   # --- sandbox ---------------------------------------------------------------
   # SMB share for save_to_share (SMB_SERVER); LAN addresses need a YAML rule.
   - {source: sandbox, host: 192.168.2.114, ports: [445], allow_private: true}
+  # UDM web UI / API (PQC network scan).
+  - {source: sandbox, host: 192.168.2.1, ports: [443, 8443], allow_private: true}
 
   # --- sandbox (examples; approving from Telegram is usually better) --------
   # - {source: sandbox, host: pypi.org, ports: [443]}
