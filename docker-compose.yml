@@ -289,6 +289,7 @@ services:
       CLOUD_INPUT_PER_1M: ${CLOUD_INPUT_PER_1M:-2.50}
       CLOUD_OUTPUT_PER_1M: ${CLOUD_OUTPUT_PER_1M:-10.00}
       DASHBOARD_TOKEN: ${DASHBOARD_TOKEN:-}
+      EGRESS_LOCKDOWN: ${EGRESS_LOCKDOWN:-false}
     # Shown in the egress panel's active rules.
     volumes:
       - ./egress/rules:/etc/egress:ro
@@ -313,6 +314,7 @@ services:
       DATABASE_URL: postgresql://egress_enforcer:${EGRESS_ENFORCER_DB_PASSWORD:?set EGRESS_ENFORCER_DB_PASSWORD (make secrets)}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
       EGRESS_INTERNAL_SUBNETS: ${AGENTNET_SUBNET:-172.30.10.0/24}, ${SANDBOXNET_SUBNET:-172.30.11.0/24}
       EGRESS_UPLOAD_CAP: ${EGRESS_UPLOAD_CAP:-10485760}
+      EGRESS_LOCKDOWN: ${EGRESS_LOCKDOWN:-false}
     volumes:
       - ./egress/rules:/etc/egress:ro
     # The LLM server on the host is reached through here (policy.yaml rule).

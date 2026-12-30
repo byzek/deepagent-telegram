@@ -11,6 +11,10 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
+from telegram.error import Forbidden
+from telegram.ext import ApplicationHandlerStop
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import egress  # noqa: E402
@@ -188,3 +192,69 @@ def test_voice_failure_from_blocked_model_download_goes_to_the_agent(monkeypatch
     asyncio.run(tg._on_voice(update, context))
     [(text, spoken)] = turns
     assert "huggingface.co:443" in text and "request_id=9" in text and spoken
+
+
+def test_lockdown_request_only_reaches_approved_chats(monkeypatch):
+    sent = []
+
+    async def do_request(self, url, method, request_data=None, **kw):
+        sent.append(url)
+        return 200, b"{}"
+
+    monkeypatch.setattr(tg.HTTPXRequest, "do_request", do_request)
+    req = tg.ContactsOnlyRequest(frozenset({1}))
+
+    def send(**params):
+        return asyncio.run(req.do_request("https://api.telegram.org/botT/x", "POST",
+                                          request_data=SimpleNamespace(parameters=params)))
+
+    send(chat_id=1, text="hi")
+    send(chat_id="1", text="hi")
+    send(file_id="f")
+    asyncio.run(req.do_request("https://api.telegram.org/botT/getMe", "POST"))
+    assert len(sent) == 4
+    for chat in (2, -100123, "@somechannel"):
+        with pytest.raises(Forbidden):
+            send(chat_id=chat, text="secret")
+    assert len(sent) == 4
+
+
+def test_lockdown_app_uses_the_guarded_request(monkeypatch):
+    _settings(monkeypatch, telegram_bot_token="1:x", allowed_telegram_user_ids=frozenset({1}),
+              egress_proxy="http://enforcer:3128", egress_lockdown=True)
+    app = tg._build(SimpleNamespace())
+    assert isinstance(app.bot.request, tg.ContactsOnlyRequest)
+    assert min(app.handlers) == -1
+    _settings(monkeypatch, egress_lockdown=False)
+    app = tg._build(SimpleNamespace())
+    assert not isinstance(app.bot.request, tg.ContactsOnlyRequest) and -1 not in app.handlers
+
+
+def test_lockdown_drops_strangers_and_group_chats(monkeypatch):
+    _settings(monkeypatch, allowed_telegram_user_ids=frozenset({1}), egress_lockdown=True)
+
+    def update(uid, chat):
+        return SimpleNamespace(effective_user=SimpleNamespace(id=uid) if uid else None,
+                               effective_chat=SimpleNamespace(id=chat) if chat else None)
+
+    asyncio.run(tg._contacts_only(update(1, 1), None))
+    for uid, chat in ((2, 2), (1, -100123), (None, -100123), (1, None)):
+        with pytest.raises(ApplicationHandlerStop):
+            asyncio.run(tg._contacts_only(update(uid, chat), None))
+
+
+def test_lockdown_refuses_allow_buttons_but_keeps_deny(monkeypatch):
+    _settings(monkeypatch, egress_approver_ids=frozenset({1}), egress_lockdown=True)
+    calls = []
+
+    async def decide(pool, rid, action, who):
+        calls.append(action)
+        return dict(id=rid)
+
+    monkeypatch.setattr(egress, "decide", decide)
+    q = _Query(1, "egress:7:always")
+    asyncio.run(tg._on_egress_callback(SimpleNamespace(callback_query=q), _ctx()))
+    assert calls == [] and "lockdown" in q.answers[0].lower()
+    q = _Query(1, "egress:7:deny")
+    asyncio.run(tg._on_egress_callback(SimpleNamespace(callback_query=q), _ctx()))
+    assert calls == ["deny"]

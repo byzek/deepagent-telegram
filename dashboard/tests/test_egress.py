@@ -233,6 +233,23 @@ def test_mode_toggle_requires_token_and_alerts_approvers():
     assert c.post("/api/egress/mode", json={"open": True, "minutes": 0}, headers=h).status_code == 422
 
 
+def test_lockdown_refuses_approvals_and_open_mode():
+    c, conn = _client()
+    h = {"X-Dashboard-Token": "s3cret-token-value"}
+    assert c.get("/api/egress").json()["lockdown"] is False
+    dash.EGRESS_LOCKDOWN = True
+    try:
+        assert c.get("/api/egress").json()["lockdown"] is True
+        for action in ("once", "always"):
+            assert c.post("/api/egress/7/decide", json={"action": action}, headers=h).status_code == 409
+        assert c.post("/api/egress/mode", json={"open": True, "minutes": 60}, headers=h).status_code == 409
+        assert not [s for s, _ in conn.sql if s.startswith("INSERT")]
+        assert c.post("/api/egress/mode", json={"open": False}, headers=h).status_code == 200
+        assert c.post("/api/egress/7/decide", json={"action": "deny"}, headers=h).status_code == 200
+    finally:
+        dash.EGRESS_LOCKDOWN = False
+
+
 def test_listing_includes_mode_and_seen():
     c, conn = _client()
     d = c.get("/api/egress").json()

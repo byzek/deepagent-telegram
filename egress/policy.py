@@ -14,6 +14,9 @@ checked in this order (the first match decides):
 7. open mode (an approver switched it on, usually with an expiry): allow;
 8. otherwise deny, and the attempt becomes a pending request a human can approve.
 
+Lockdown (EGRESS_LOCKDOWN) shortens that: after the denies, only `allow_private`
+YAML rules and the agent's Telegram API rule count, and nothing is approvable.
+
 Names that resolve to private addresses are caught later by `target_allowed`.
 """
 from __future__ import annotations
@@ -28,6 +31,9 @@ log = logging.getLogger("egress.policy")
 WEB_PORTS = (80, 443)
 # A host approved this recently is "first contact": uploads to it are capped.
 FIRST_CONTACT_SECONDS = 24 * 3600
+# The one internet destination lockdown keeps. Agent only: from the sandbox, code
+# could post to Telegram with someone else's bot token.
+TELEGRAM = ("agent", "api.telegram.org", 443)
 
 
 @dataclass(frozen=True)
@@ -91,7 +97,8 @@ def parse_feed(data: dict | None) -> list[Rule]:
 
 
 def decide(source: str, host: str, port: int, *, feed: list[Rule], yaml_rules: list[Rule],
-           db_rules: list[Rule], now: float, open_mode: bool = False) -> Decision:
+           db_rules: list[Rule], now: float, open_mode: bool = False,
+           lockdown: bool = False) -> Decision:
     hit = lambda rules, action: next(  # noqa: E731
         (r for r in rules if r.action == action and _matches(r, source, host, port, now)), None)
     if r := hit(feed, "deny"):
@@ -100,10 +107,14 @@ def decide(source: str, host: str, port: int, *, feed: list[Rule], yaml_rules: l
         return Decision(False, "policy_deny", rule=r)
     if r := hit(db_rules, "deny"):
         return Decision(False, "denied_by_approver", rule=r)
+    if lockdown and (source, _norm(host), port) != TELEGRAM:
+        yaml_rules = [r for r in yaml_rules if r.allow_private]
     if r := hit(yaml_rules, "allow"):
         return Decision(True, "policy_allow", rule=r)
     if is_private_literal(host):
         return Decision(False, "private_address")
+    if lockdown:
+        return Decision(False, "lockdown")
     if r := hit(db_rules, "allow"):
         recent = r.created_at is not None and now - r.created_at < FIRST_CONTACT_SECONDS
         return Decision(True, "approved", rule=r, first_contact=recent)
@@ -138,6 +149,12 @@ def target_allowed(ips: list[str], allow_private: bool) -> tuple[bool, str]:
         if ip.is_reserved:
             return False, f"{ip} is reserved"
     return True, "ok"
+
+
+def is_lan(ips: list[str]) -> bool:
+    """Every address is off the public internet (lockdown's check on allow_private rules)."""
+    addrs = [ipaddress.ip_address(raw) for raw in ips]
+    return bool(addrs) and not any((getattr(ip, "ipv4_mapped", None) or ip).is_global for ip in addrs)
 
 
 class FilePolicy:

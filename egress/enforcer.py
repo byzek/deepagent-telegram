@@ -20,7 +20,7 @@ import uuid
 from collections import defaultdict
 from urllib.parse import urlsplit
 
-from policy import FilePolicy, Rule, decide, target_allowed
+from policy import FilePolicy, Rule, decide, is_lan, target_allowed
 
 log = logging.getLogger("egress.enforcer")
 
@@ -32,6 +32,13 @@ SOURCE_REFRESH_SECONDS = 5
 LAN_HINT = ("Approvals and open mode never reach private/LAN addresses; only an allow_private "
             "rule in egress/rules/policy.yaml on the server can. Tell the user.")
 _STATUS = {400: "Bad Request", 403: "Forbidden", 429: "Too Many Requests", 502: "Bad Gateway"}
+
+
+def parse_flag(raw: str) -> bool:
+    v = raw.strip().lower()
+    if v not in ("", "0", "false", "no", "off", "1", "true", "yes", "on"):
+        raise ValueError(f"EGRESS_LOCKDOWN must be true or false, got {raw!r}")
+    return v in ("1", "true", "yes", "on")
 
 
 def _split_hostport(s: str) -> tuple[str, int] | None:
@@ -85,8 +92,9 @@ async def _system_resolve(host: str) -> list[str]:
 class Enforcer:
     def __init__(self, *, policy, store, source_of, resolve=_system_resolve, guard=target_allowed,
                  upload_cap: int = 10 * 1024 * 1024, max_pending: int = 50, max_conns: int = 64,
-                 now=time.time, refresh_sources=None):
+                 now=time.time, refresh_sources=None, lockdown: bool = False):
         self.policy, self.store, self.source_of = policy, store, source_of
+        self.lockdown = lockdown
         self.refresh_sources = refresh_sources
         self._refreshed_at = -1e9
         self.resolve, self.guard, self.now = resolve, guard, now
@@ -161,13 +169,15 @@ class Enforcer:
         yaml_rules, feed = self.policy.current()
         db_rules, open_mode = await self._rules()
         d = decide(source, host, port, feed=feed, yaml_rules=yaml_rules,
-                   db_rules=db_rules, now=self.now(), open_mode=open_mode)
+                   db_rules=db_rules, now=self.now(), open_mode=open_mode, lockdown=self.lockdown)
         if not d.allowed:
             await self._deny(writer, source, host, port, d)
             return
 
         ips = await self._safe(self.resolve(host), [])
         ok, why = self.guard(ips, d.rule.allow_private)
+        if ok and self.lockdown and d.rule.allow_private and not is_lan(ips):
+            ok, why = False, f"lockdown: {', '.join(ips)} is not a LAN address"
         if not ok:
             log.info("deny %s %s: %s", source, target, why)
             rid = await self._safe(self.store.record(source, host, port, "blocked")) if ips else None
@@ -366,7 +376,10 @@ async def amain() -> None:
         upload_cap=int(os.environ.get("EGRESS_UPLOAD_CAP", str(10 * 1024 * 1024))),
         max_pending=int(os.environ.get("EGRESS_MAX_PENDING", "50")),
         max_conns=int(os.environ.get("EGRESS_MAX_CONNS", "64")),
+        lockdown=parse_flag(os.environ.get("EGRESS_LOCKDOWN", "")),
     )
+    if enf.lockdown:
+        log.warning("lockdown: only allow_private rules and the agent's Telegram API are reachable")
     enf.policy.current()
     tasks = [asyncio.create_task(sources.loop()), asyncio.create_task(_heartbeat(store, uuid.uuid4().hex))]
     server = await asyncio.start_server(enf.handle, "0.0.0.0", int(os.environ.get("EGRESS_PORT", "3128")))

@@ -12,17 +12,20 @@ import re
 import telegramify_markdown
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
     MessageReactionHandler,
+    TypeHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 from app import egress, practice, reflect, russian, threads, voice
 from app.config import settings
@@ -50,6 +53,29 @@ _UNSAFE_NAME = re.compile(r'[<>:"|?*\x00-\x1f]')
 def _authorized(update: Update) -> bool:
     user = update.effective_user
     return bool(user and user.id in settings.allowed_telegram_user_ids)
+
+
+class ContactsOnlyRequest(HTTPXRequest):
+    """Lockdown: refuses any Bot API call aimed at a chat that isn't an approved
+    contact's private chat (whose id is the user's id), whatever code made it."""
+
+    def __init__(self, allowed: frozenset[int], **kw):
+        super().__init__(**kw)
+        self._allowed = {str(i) for i in allowed}
+
+    async def do_request(self, url, method, request_data=None, **kw):
+        chat = request_data.parameters.get("chat_id") if request_data else None
+        if chat is not None and str(chat) not in self._allowed:
+            raise Forbidden(f"lockdown: chat {chat} is not an approved contact")
+        return await super().do_request(url, method, request_data=request_data, **kw)
+
+
+async def _contacts_only(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Lockdown: drop everything but private chats with approved contacts."""
+    chat = update.effective_chat
+    if not _authorized(update) or not chat or chat.id != update.effective_user.id:
+        log.info("lockdown: dropped Telegram update from %s", update.effective_user)
+        raise ApplicationHandlerStop
 
 
 def _ctx(context: ContextTypes.DEFAULT_TYPE):
@@ -474,6 +500,9 @@ async def _on_egress_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         await q.answer("Unknown action.")
         return
     rid, action = parsed
+    if settings.egress_lockdown and action != "deny":
+        await q.answer("Egress is in lockdown; nothing can be approved.", show_alert=True)
+        return
     done = await egress.decide(_ctx(context).pool, rid, action, f"telegram:{q.from_user.id}")
     await q.answer()
     status = _EGRESS_DONE[action] if done else "already decided elsewhere"
@@ -481,20 +510,23 @@ async def _on_egress_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 def _build(ctx) -> Application:
-    builder = (
-        ApplicationBuilder()
-        .token(settings.telegram_bot_token)
-        # Generous HTTP timeouts so sending replies (or a slow Bot API) doesn't
-        # surface as a failed turn under load.
-        .connect_timeout(30)
-        .read_timeout(30)
-        .write_timeout(30)
-        .pool_timeout(30)
-    )
-    if settings.egress_proxy:
-        builder = builder.proxy(settings.egress_proxy).get_updates_proxy(settings.egress_proxy)
+    builder = ApplicationBuilder().token(settings.telegram_bot_token)
+    if settings.egress_proxy:  # must precede .request()
+        builder = builder.get_updates_proxy(settings.egress_proxy)
+    # Generous HTTP timeouts so sending replies (or a slow Bot API) doesn't
+    # surface as a failed turn under load.
+    if settings.egress_lockdown:
+        builder = builder.request(ContactsOnlyRequest(
+            settings.allowed_telegram_user_ids, connection_pool_size=256, proxy=settings.egress_proxy or None,
+            connect_timeout=30, read_timeout=30, write_timeout=30, pool_timeout=30))
+    else:
+        builder = builder.connect_timeout(30).read_timeout(30).write_timeout(30).pool_timeout(30)
+        if settings.egress_proxy:
+            builder = builder.proxy(settings.egress_proxy)
     app = builder.build()
     app.bot_data["ctx"] = ctx
+    if settings.egress_lockdown:
+        app.add_handler(TypeHandler(Update, _contacts_only), group=-1)
     app.add_handler(CommandHandler("start", _start))
     app.add_handler(CommandHandler("help", _help))
     app.add_handler(CommandHandler("whoami", _whoami))

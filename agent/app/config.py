@@ -26,6 +26,13 @@ def _split_csv(raw: str) -> tuple[str, ...]:
     return tuple(x.strip() for x in raw.split(",") if x.strip())
 
 
+def _flag(name: str) -> bool:
+    v = os.environ.get(name, "").strip().lower()
+    if v not in ("", "0", "false", "no", "off", "1", "true", "yes", "on"):
+        raise ValueError(f"{name} must be true or false, got {v!r}")
+    return v in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
     # --- LLM -----------------------------------------------------------------
@@ -135,6 +142,9 @@ class Settings:
             os.environ.get("EGRESS_APPROVER_IDS") or os.environ.get("ALLOWED_TELEGRAM_USER_IDS", "")
         )
     )
+    # LAN + approved Telegram contacts only. The enforcer applies the network half;
+    # the Telegram adapter refuses every other chat.
+    egress_lockdown: bool = field(default_factory=lambda: _flag("EGRESS_LOCKDOWN"))
     # The agent creates the enforcer's least-privilege DB role with this password.
     egress_enforcer_db_password: str = os.environ.get("EGRESS_ENFORCER_DB_PASSWORD", "")
 
@@ -243,6 +253,9 @@ class Settings:
                 missing.append("DISCORD_BOT_TOKEN")
             if not self.allowed_discord_user_ids:
                 missing.append("ALLOWED_DISCORD_USER_IDS")
+            if self.egress_lockdown:
+                raise RuntimeError("EGRESS_LOCKDOWN only allows Telegram; unset DISCORD_BOT_TOKEN"
+                                   " or set MESSAGING_PLATFORMS=telegram")
 
         if self.voice_url and not self.voice_token:
             missing.append("VOICE_TOKEN (required when VOICE_URL is set)")

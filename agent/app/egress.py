@@ -213,6 +213,10 @@ LAN_HINT = ("Approvals and open mode never reach private/LAN addresses; only an 
             "rule in egress/rules/policy.yaml on the server can. Tell the user that.")
 
 
+LOCKDOWN = ("Egress is in lockdown: only the LAN hosts in egress/rules/policy.yaml and Telegram are "
+            "reachable, and nothing can be approved. Only EGRESS_LOCKDOWN in .env on the server changes that.")
+
+
 def is_lan(host: str) -> bool:
     """A private/loopback/link-local IP literal (the enforcer never opens these from approvals)."""
     try:
@@ -229,7 +233,7 @@ def blocked_note(rows: list[dict], context: str | None = None) -> str:
         dest = f"{r['source']} {r['host']}:{r['port']} (request #{r['id']})"
         if is_lan(r["host"]):
             lines.append(f"[egress] BLOCKED {dest}{where}: LAN address. {LAN_HINT} Don't retry it.")
-        elif r["status"] == "blocked":
+        elif r["status"] == "blocked" or settings.egress_lockdown:
             lines.append(f"[egress] BLOCKED {dest}{where}: blocked by policy, cannot be approved. "
                          "Don't retry it or try another route; tell the user if the task needs it.")
         else:
@@ -293,6 +297,8 @@ async def request_access(pool, justification: str, request_id: int | None = None
                          wait_seconds: float = 120, poll: float = 2.0) -> str:
     if err := justification_error(justification):
         return f"REJECTED: {err}"
+    if settings.egress_lockdown:
+        return f"DENIED: {LOCKDOWN} Don't retry it; tell the user."
     async with pool.connection() as conn:
         if request_id is not None:
             rows = await _fetch(conn, "SELECT id, source, host, port, status FROM egress_request"
@@ -466,6 +472,8 @@ async def mode_command(pool, arg: str, who: str, *, now: datetime | None = None)
     """Handle `/egress [status | open [duration] | close]`."""
     now = now or datetime.now(timezone.utc)
     verb, _, rest = (arg or "status").strip().lower().partition(" ")
+    if settings.egress_lockdown and verb not in ("close", "lock"):
+        return f"🔒 {LOCKDOWN}"
     if verb == "open":
         try:
             minutes = parse_duration(rest)

@@ -150,6 +150,36 @@ def test_allow_private_flag_is_parsed():
     assert d.allowed and d.rule.allow_private
 
 
+def test_lockdown_leaves_only_lan_rules_and_the_agents_telegram():
+    rules = parse_rules({"allow": [
+        {"source": "*", "host": "api.telegram.org"},
+        {"source": "sandbox", "host": "pypi.org"},
+        {"source": "sandbox", "host": "192.168.2.114", "ports": [445], "allow_private": True}],
+        "deny": [{"source": "sandbox", "host": "192.168.2.9"}]})
+    approved = [Rule(host="github.com", source="sandbox", ports=(443,), rule_id=1)]
+
+    def d(source, host, port=443):
+        return decide(source, host, port, feed=[], yaml_rules=rules, db_rules=approved, now=NOW,
+                      open_mode=True, lockdown=True)
+
+    assert d("agent", "api.telegram.org").allowed
+    assert d("sandbox", "192.168.2.114", 445).allowed
+    for source, host, port in (("sandbox", "api.telegram.org", 443), ("agent", "api.telegram.org", 80),
+                               ("sandbox", "pypi.org", 443), ("sandbox", "github.com", 443),
+                               ("sandbox", "new.example", 443)):
+        r = d(source, host, port)
+        assert not r.allowed and not r.approvable and r.reason == "lockdown", (source, host, port)
+    assert d("sandbox", "192.168.2.1").reason == "private_address"
+    assert d("sandbox", "192.168.2.9").reason == "policy_deny"
+
+
+def test_is_lan_needs_every_address_private():
+    assert policy.is_lan(["192.168.2.114", "fd00::1", "100.64.0.1", "::ffff:10.0.0.5"])
+    assert not policy.is_lan(["192.168.2.114", "93.184.216.34"])
+    assert not policy.is_lan(["2606:4700::1111"])
+    assert not policy.is_lan([])
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

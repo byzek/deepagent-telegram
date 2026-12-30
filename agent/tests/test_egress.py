@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import sys
@@ -200,6 +201,24 @@ def test_request_access_never_claims_a_lan_address_is_open():
     out = asyncio.run(egress.request_access(pool, "Check the public resolver for the user",
                                             host="8.8.8.8", wait_seconds=0.03, poll=0.01))
     assert out.startswith("PENDING")
+
+
+def test_lockdown_offers_no_way_to_open_the_internet():
+    saved, egress.settings = egress.settings, dataclasses.replace(egress.settings, egress_lockdown=True)
+    try:
+        pool = FakePool()
+        rid = pool.conn.add("sandbox", "pypi.org")
+        note = egress.blocked_note([dict(id=rid, source="sandbox", host="pypi.org", port=443, status="pending")])
+        assert "cannot be approved" in note and "request_network_access" not in note
+        for kw in ({"request_id": rid}, {"host": "docs.python.org"}):
+            out = asyncio.run(egress.request_access(pool, "Install the requests package for the user", **kw))
+            assert out.startswith("DENIED") and "lockdown" in out, out
+        assert not pool.conn.updates and len(pool.conn.reqs) == 1
+        for arg in ("open 1h", "open forever", "status"):
+            assert "lockdown" in asyncio.run(egress.mode_command(pool, arg, "telegram:1")).lower()
+        assert not hasattr(pool.conn, "mode")
+    finally:
+        egress.settings = saved
 
 
 def test_untrusted_command_heuristic():

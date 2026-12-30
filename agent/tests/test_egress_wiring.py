@@ -13,6 +13,7 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import httpx  # noqa: E402
+import pytest  # noqa: E402
 
 from app import backend_sandbox, egress  # noqa: E402
 from app.messaging import dispatch  # noqa: E402
@@ -140,3 +141,21 @@ def test_settings_egress_defaults(monkeypatch):
     assert Settings().egress_approver_ids == frozenset({22})
     monkeypatch.delenv("HTTPS_PROXY")
     assert Settings().egress_proxy == ""
+
+
+def test_settings_lockdown_flag_and_discord_conflict(monkeypatch):
+    from app.config import Settings
+    monkeypatch.setenv("EGRESS_LOCKDOWN", "true")
+    assert Settings().egress_lockdown
+    monkeypatch.setenv("EGRESS_LOCKDOWN", "ture")
+    with pytest.raises(ValueError):
+        Settings()
+    monkeypatch.delenv("EGRESS_LOCKDOWN")
+    assert not Settings().egress_lockdown
+
+    kw = dict(database_url="x", sandbox_token="x", telegram_bot_token="x", voice_url="", parse_url="",
+              allowed_telegram_user_ids=frozenset({1}), messaging_platforms=("telegram", "discord"),
+              discord_bot_token="x", allowed_discord_user_ids=frozenset({1}), memory_backend="pgvector")
+    Settings(**kw).validate()
+    with pytest.raises(RuntimeError, match="EGRESS_LOCKDOWN"):
+        Settings(**kw, egress_lockdown=True).validate()

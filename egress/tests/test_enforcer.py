@@ -327,6 +327,47 @@ def test_guard_refusal_blocks_connection():
     run(go())
 
 
+def test_lockdown_ignores_approvals_and_open_mode():
+    async def go():
+        up, up_port, received = await _echo_server()
+        store = MemStore(open_until=float("inf"),
+                         db_rules=[Rule(host="ok.test", source="sandbox", ports=(up_port,), rule_id=1)])
+        srv, port = await _start(store, StaticPolicy(), lockdown=True)
+        r, w = await _request(port, f"CONNECT ok.test:{up_port} HTTP/1.1\r\n\r\n".encode())
+        resp = await r.read()
+        assert resp.startswith(b"HTTP/1.1 403") and b"lockdown, cannot be approved" in resp
+        assert store.records == [("sandbox", "ok.test", up_port, "blocked")] and not received
+        srv.close(); up.close()
+    run(go())
+
+
+def test_lockdown_refuses_a_lan_rule_that_resolves_to_the_internet():
+    async def go():
+        store = MemStore()
+        enf = enforcer.Enforcer(
+            policy=StaticPolicy(allow=[{"source": "sandbox", "host": "nas.lan", "allow_private": True}]),
+            store=store, source_of=lambda ip: "sandbox", lockdown=True,
+            resolve=lambda host: asyncio.sleep(0, ["93.184.216.34"]))
+        srv = await asyncio.start_server(enf.handle, "127.0.0.1", 0)
+        r, w = await _request(srv.sockets[0].getsockname()[1], b"CONNECT nas.lan:443 HTTP/1.1\r\n\r\n")
+        resp = await r.read()
+        assert resp.startswith(b"HTTP/1.1 403") and b"not a LAN address" in resp
+        assert store.records == [("sandbox", "nas.lan", 443, "blocked")]
+        srv.close()
+    run(go())
+
+
+def test_lockdown_flag_rejects_typos():
+    assert enforcer.parse_flag("true") and enforcer.parse_flag("On") and enforcer.parse_flag("1")
+    assert not enforcer.parse_flag("") and not enforcer.parse_flag("false")
+    try:
+        enforcer.parse_flag("ture")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a typo must not silently disable lockdown")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

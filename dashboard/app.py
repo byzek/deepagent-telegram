@@ -27,6 +27,8 @@ MEMORY_BACKEND = os.environ.get("MEMORY_BACKEND", "pgvector")
 # Required for approving/revoking egress; empty = the egress panel is read-only.
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 EGRESS_POLICY = os.environ.get("EGRESS_POLICY", "/etc/egress/policy.yaml")
+# The enforcer applies this; here it only stops the UI from offering what it would ignore.
+EGRESS_LOCKDOWN = os.environ.get("EGRESS_LOCKDOWN", "").strip().lower() in ("1", "true", "yes", "on")
 
 # --- Cost comparison (self-hosted vs cloud) ---------------------------------
 # The whole point of running your own model is not paying per token. To make
@@ -280,7 +282,8 @@ async def egress():
     return JSONResponse({"pending": pending, "rules": rules, "policy_rules": _policy_rules(),
                          "mode": mode[0] if mode else {"active": False}, "seen": seen,
                          "health": [{**h, "age": float(h["age"])} for h in health],
-                         "alerts": alerts, "can_decide": bool(DASHBOARD_TOKEN)})
+                         "alerts": alerts, "can_decide": bool(DASHBOARD_TOKEN),
+                         "lockdown": EGRESS_LOCKDOWN})
 
 
 @app.get("/api/egress/history")
@@ -338,6 +341,8 @@ class Decision(BaseModel):
 async def egress_decide(request_id: int, body: Decision,
                         x_dashboard_token: str | None = Header(default=None)):
     _require_token(x_dashboard_token)
+    if EGRESS_LOCKDOWN and body.action != "deny":
+        raise HTTPException(409, "egress is in lockdown (EGRESS_LOCKDOWN); nothing can be approved")
     rule_action, status = _DECISIONS[body.action]
     expires = datetime.now(timezone.utc) + _ONCE if body.action == "once" else None
     async with _pool.connection() as conn:
@@ -375,6 +380,8 @@ async def egress_mode(body: Mode, x_dashboard_token: str | None = Header(default
     """Open mode: the enforcer allows anything not explicitly denied (and not a
     private address), logging new destinations as 'seen'. No minutes = until closed."""
     _require_token(x_dashboard_token)
+    if EGRESS_LOCKDOWN and body.open:
+        raise HTTPException(409, "egress is in lockdown (EGRESS_LOCKDOWN); it can't be opened")
     until = datetime.now(timezone.utc) + timedelta(minutes=body.minutes) if body.open and body.minutes else None
     detail = (f"open mode turned ON from the dashboard, until {until:%Y-%m-%d %H:%M} UTC" if until
               else "open mode turned ON from the dashboard, until someone closes it" if body.open
@@ -838,8 +845,9 @@ function egProv(r){
   return out.join('<br>');
 }
 const MODE_OPEN=[[60,'Open 1 h'],[480,'Open 8 h'],['','Open until closed']];
-function renderMode(m){
+function renderMode(m,lockdown){
   const el=document.getElementById('eg_mode'), dis=unlocked?'':'disabled title="Unlock above first"';
+  if(lockdown){el.innerHTML='<span class="pill approved">lockdown</span><span class="mut">LAN hosts in policy.yaml and Telegram only; approvals and open mode are ignored</span>';return;}
   el.innerHTML=(m.active
       ?'<span class="pill denied">open</span><span class="mut">'+(m.open_until?'until '+new Date(m.open_until).toLocaleString():'until someone locks it')+' · set by '+esc(m.set_by)+'</span>'
         +`<button class="ok" data-mode="close" ${dis}>Lock now</button>`
@@ -857,8 +865,8 @@ async function refreshEgress(){
     const d=await (await fetch('/api/egress')).json();
     if(canDecide!==d.can_decide){canDecide=d.can_decide;renderLock();}
     document.getElementById('eg_health').innerHTML=(d.health.map(h=>`${esc(h.component)} ${h.age<120?pill('up'):pill('down')}`).join(' ')||'enforcer '+pill('down'))
-      +(d.mode.active?' <span class="pill denied">egress open</span>':'');
-    renderMode(d.mode);
+      +(d.mode.active&&!d.lockdown?' <span class="pill denied">egress open</span>':'');
+    renderMode(d.mode,d.lockdown);
     document.getElementById('eg_seen_panel').hidden=!d.seen.length;
     const seen=document.getElementById('eg_seen');
     seen.innerHTML='<tr><th>#</th><th class="l">connection</th><th>connections</th><th>last</th><th></th></tr>'

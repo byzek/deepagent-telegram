@@ -392,6 +392,14 @@ deny:
   - {source: "*", host: "*.doubleclick.net"}
 ```
 
+**Lockdown** (`EGRESS_LOCKDOWN=true` in `.env`, then `make up`): the only
+destinations left are the `allow_private` hosts in `policy.yaml` (which must
+resolve to private addresses) and, for the agent alone, `api.telegram.org`.
+Approvals, "Allow always" rules and open mode are ignored, and the bot only
+talks in private chats with `ALLOWED_TELEGRAM_USER_IDS`: no groups, and no
+`/whoami` for strangers. Web search, 1Password lookups (so `save_to_share`),
+skill installs, image generation and model downloads stop working.
+
 Setup: `make secrets` prints `EGRESS_ENFORCER_DB_PASSWORD` (required; the agent
 creates the enforcer's Postgres role with it) and `DASHBOARD_TOKEN`.
 
